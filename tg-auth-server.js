@@ -19,6 +19,9 @@
  *   ADMIN_IDS     Telegram id владельца (или нескольких через запятую): сюда приходят заказы.
  *                 Свой id покажет команда /id в боте.
  *   TIMEZONE      часовой пояс для времени заказа (по умолчанию Europe/Moscow)
+ *   SHOP_URL      адрес магазина для кнопки меню (по умолчанию https://nlsshop.vercel.app)
+ *   CHANNEL_URL   адрес канала (по умолчанию https://t.me/PUBGM_NAMELESS)
+ *   SUPPORT_URL   ссылка на поддержку, например https://t.me/ваш_ник (если не задана, кнопки нет)
  *
  * Бот работает через getUpdates, поэтому у него не должен быть установлен webhook.
  * Сервер надо запускать по HTTPS (например, за nginx или Caddy).
@@ -57,7 +60,57 @@ function sweep() {
   for (const [k, v] of pending) if (v.exp < now) pending.delete(k);
 }
 
-const WELCOME = 'Привет! Это бот магазина NLS.\n\nЗдесь будут другие функции магазина. Чтобы войти на сайт, нажми «Войти через Telegram» на сайте.';
+/* ===== Меню бота: тексты и кнопки можно менять здесь ===== */
+const httpsUrl = v => (/^https:\/\/\S+$/.test(String(v || '')) ? String(v) : '');
+const SHOP_URL = httpsUrl(process.env.SHOP_URL) || 'https://nlsshop.vercel.app';
+const CHANNEL_URL = httpsUrl(process.env.CHANNEL_URL) || 'https://t.me/PUBGM_NAMELESS';
+const SUPPORT_URL = httpsUrl(process.env.SUPPORT_URL);
+
+const TEXTS = {
+  menu: 'Привет! Это бот магазина NLS 👋\n\nUC и пропуски для PUBG Mobile. Выбери, что нужно:',
+  how: '📖 <b>Как заказать</b>\n\n' +
+    '1. Открой магазин по кнопке «Открыть сайт магазина».\n' +
+    '2. Выбери UC или пропуски, количество можно менять.\n' +
+    '3. Войди через Telegram или создай аккаунт.\n' +
+    '4. Введи игровой UID (пароль от игры не нужен) и выбери способ оплаты.\n' +
+    '5. Нажми «Оформить заказ» и сохрани номер заказа.',
+  faq: '❓ <b>Частые вопросы</b>\n\n' +
+    '<b>Нужен ли пароль от игры?</b>\nНет, нужен только игровой UID.\n\n' +
+    '<b>Где взять UID?</b>\nВ PUBG Mobile он указан в профиле игрока, рядом с ником.\n\n' +
+    '<b>Как войти на сайт?</b>\nНажми «Войти через Telegram» на сайте, затем Start у этого бота.'
+};
+
+function menuKeyboard() {
+  const rows = [
+    [{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }],
+    [{ text: '📖 Как заказать', callback_data: 'how' }, { text: '❓ Вопросы', callback_data: 'faq' }],
+    [{ text: '📢 Канал', url: CHANNEL_URL }]
+  ];
+  if (SUPPORT_URL) rows[2].push({ text: '💬 Поддержка', url: SUPPORT_URL });
+  return { inline_keyboard: rows };
+}
+const backKeyboard = { inline_keyboard: [[{ text: '← Назад в меню', callback_data: 'menu' }]] };
+
+function showMenu(chatId) {
+  return tg('sendMessage', { chat_id: chatId, text: TEXTS.menu, reply_markup: menuKeyboard() });
+}
+
+// Нажатия на кнопки меню: меняем текст того же сообщения
+async function handleCallback(cq) {
+  const msg = cq.message;
+  try {
+    if (msg && msg.chat && msg.chat.type === 'private') {
+      const key = cq.data;
+      if (key === 'menu') {
+        await tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: TEXTS.menu, reply_markup: menuKeyboard() });
+      } else if (key === 'how' || key === 'faq') {
+        await tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: TEXTS[key], parse_mode: 'HTML', reply_markup: backKeyboard });
+      }
+    }
+  } finally {
+    await tg('answerCallbackQuery', { callback_query_id: cq.id }); // убирает «часики» на кнопке
+  }
+}
 
 // Вход на сайт: ссылка вида t.me/<бот>?start=login_<токен> (параметр в ссылке Telegram делает только через /start).
 async function handleLogin(m, token) {
@@ -71,6 +124,7 @@ async function handleLogin(m, token) {
 }
 
 async function handleUpdate(u) {
+  if (u.callback_query) return handleCallback(u.callback_query);
   const m = u.message;
   if (!m || !m.text || !m.from || !m.chat || m.chat.type !== 'private') return;
   const text = m.text.trim();
@@ -79,9 +133,9 @@ async function handleUpdate(u) {
   const login = text.match(/^\/start(?:@\w+)?\s+login_([A-Za-z0-9_-]{16,64})$/);
   if (login) return handleLogin(m, login[1]);
 
-  // 2. Обычный /start (без параметра): главное меню бота
-  if (/^\/start(?:@\w+)?(?:\s|$)/.test(text)) {
-    await tg('sendMessage', { chat_id: m.chat.id, text: WELCOME });
+  // 2. Обычный /start (без параметра) и /menu: главное меню бота
+  if (/^\/(?:start|menu)(?:@\w+)?(?:\s|$)/.test(text)) {
+    await showMenu(m.chat.id);
     return;
   }
 
@@ -95,14 +149,14 @@ async function handleUpdate(u) {
   }
 
   // 4. Всё остальное
-  await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Нажми /start, чтобы открыть меню.' });
+  await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Вот меню:', reply_markup: menuKeyboard() });
 }
 
 async function pollUpdates() {
   let offset = 0;
   for (;;) {
     try {
-      const r = await tg('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
+      const r = await tg('getUpdates', { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] });
       if (!r.ok) throw new Error(r.description || 'getUpdates failed');
       for (const u of r.result) { offset = u.update_id + 1; await handleUpdate(u); }
     } catch (e) {
@@ -265,6 +319,7 @@ const server = http.createServer((req, res) => {
   const me = await tg('getMe');
   if (!me.ok) { console.error('Неверный BOT_TOKEN:', me.description); process.exit(1); }
   botName = me.result.username;
+  tg('setMyCommands', { commands: [{ command: 'start', description: 'Главное меню' }] }).catch(() => {});
   if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
   server.listen(PORT, () => console.log('Сервер входа запущен на порту ' + PORT + ', бот @' + botName));
   pollUpdates();
