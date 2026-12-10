@@ -1,0 +1,122 @@
+/*
+ * Сервер входа через Telegram для магазина NLS.
+ * Node.js 18+, без зависимостей.
+ *
+ * Как это работает:
+ *   1. Сайт просит у сервера одноразовый токен (POST /tg/start) и получает ссылку t.me/<бот>?start=<токен>.
+ *   2. Пользователь открывает ссылку и нажимает Start. Telegram сам присылает боту
+ *      его настоящий id и ник, подделать их нельзя.
+ *   3. Сайт опрашивает сервер (GET /tg/poll?token=...) и, когда бот подтвердил токен,
+ *      получает данные пользователя. Токен одноразовый и живёт 5 минут.
+ *
+ * Запуск:
+ *   BOT_TOKEN=123456:ABC... ALLOW_ORIGIN=https://ваш-сайт.ру node tg-auth-server.js
+ *
+ * Переменные окружения:
+ *   BOT_TOKEN     токен бота от @BotFather (обязательно)
+ *   ALLOW_ORIGIN  адрес сайта для CORS, например https://shop.example.com (по умолчанию *)
+ *   PORT          порт сервера (по умолчанию 8787)
+ *
+ * Бот работает через getUpdates, поэтому у него не должен быть установлен webhook.
+ * Сервер надо запускать по HTTPS (например, за nginx или Caddy).
+ */
+const http = require('http');
+const crypto = require('crypto');
+
+const TOKEN = process.env.BOT_TOKEN;
+const PORT = +process.env.PORT || 8787;
+const ORIGIN = process.env.ALLOW_ORIGIN || '*';
+const TTL = 5 * 60 * 1000;
+const MAX_PENDING = 5000;
+
+if (!TOKEN) { console.error('Задай BOT_TOKEN'); process.exit(1); }
+
+const API = 'https://api.telegram.org/bot' + TOKEN;
+const pending = new Map(); // токен -> { exp, user }
+let botName = '';
+
+async function tg(method, body) {
+  const r = await fetch(API + '/' + method, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+  return r.json();
+}
+
+function sweep() {
+  const now = Date.now();
+  for (const [k, v] of pending) if (v.exp < now) pending.delete(k);
+}
+
+async function handleUpdate(u) {
+  const m = u.message;
+  if (!m || !m.text || !m.from || !m.chat || m.chat.type !== 'private') return;
+  const match = m.text.match(/^\/start\s+([A-Za-z0-9_-]{16,64})$/);
+  if (!match) {
+    await tg('sendMessage', { chat_id: m.chat.id, text: 'Чтобы войти на сайт NLS, нажми «Войти через Telegram» на сайте.' });
+    return;
+  }
+  const p = pending.get(match[1]);
+  if (!p || p.exp < Date.now() || p.user) {
+    await tg('sendMessage', { chat_id: m.chat.id, text: 'Ссылка устарела. Вернись на сайт и нажми «Войти через Telegram» ещё раз.' });
+    return;
+  }
+  p.user = { id: m.from.id, username: m.from.username || '', first_name: m.from.first_name || '' };
+  await tg('sendMessage', { chat_id: m.chat.id, text: 'Готово! Вернись на сайт: вход выполнен.' });
+}
+
+async function pollUpdates() {
+  let offset = 0;
+  for (;;) {
+    try {
+      const r = await tg('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
+      if (!r.ok) throw new Error(r.description || 'getUpdates failed');
+      for (const u of r.result) { offset = u.update_id + 1; await handleUpdate(u); }
+    } catch (e) {
+      console.error('Telegram:', e.message);
+      await new Promise(res => setTimeout(res, 3000));
+    }
+  }
+}
+
+function send(res, code, obj) {
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'access-control-allow-origin': ORIGIN,
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'content-type',
+    'cache-control': 'no-store'
+  });
+  res.end(JSON.stringify(obj));
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (req.method === 'OPTIONS') return send(res, 204, {});
+  if (req.method === 'GET' && url.pathname === '/') return send(res, 200, { ok: true }); // для проверки работы (UptimeRobot)
+  if (req.method === 'POST' && url.pathname === '/tg/start') {
+    sweep();
+    if (pending.size >= MAX_PENDING) return send(res, 429, { error: 'busy' });
+    const token = crypto.randomBytes(24).toString('base64url');
+    pending.set(token, { exp: Date.now() + TTL, user: null });
+    return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=' + token });
+  }
+  if (req.method === 'GET' && url.pathname === '/tg/poll') {
+    const token = url.searchParams.get('token') || '';
+    const p = pending.get(token);
+    if (!p || p.exp < Date.now()) { pending.delete(token); return send(res, 200, { status: 'expired' }); }
+    if (!p.user) return send(res, 200, { status: 'pending' });
+    pending.delete(token); // одноразовый
+    return send(res, 200, { status: 'ok', user: p.user });
+  }
+  send(res, 404, { error: 'not found' });
+});
+
+(async () => {
+  const me = await tg('getMe');
+  if (!me.ok) { console.error('Неверный BOT_TOKEN:', me.description); process.exit(1); }
+  botName = me.result.username;
+  server.listen(PORT, () => console.log('Сервер входа запущен на порту ' + PORT + ', бот @' + botName));
+  pollUpdates();
+})();
