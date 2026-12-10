@@ -1,33 +1,40 @@
 /*
- * Сервер входа через Telegram для магазина NLS.
- * Node.js 18+, без зависимостей.
+ * Сервер магазина NLS: вход через Telegram, заказы в базе данных, бот с меню.
+ * Node.js 18+. Зависимость: pg (ставится командой npm install).
  *
  * Как это работает:
  *   1. Сайт просит у сервера одноразовый токен (POST /tg/start) и получает ссылку t.me/<бот>?start=login_<токен>.
  *   2. Пользователь открывает ссылку и нажимает Start. Telegram сам присылает боту
  *      его настоящий id и ник, подделать их нельзя.
- *   3. Сайт опрашивает сервер (GET /tg/poll?token=...) и, когда бот подтвердил токен,
- *      получает данные пользователя. Токен одноразовый и живёт 5 минут.
- *
- * Запуск:
- *   BOT_TOKEN=123456:ABC... ALLOW_ORIGIN=https://ваш-сайт.ру node tg-auth-server.js
+ *   3. Сайт опрашивает сервер (GET /tg/poll?token=...). Когда бот подтвердил токен, сервер
+ *      создаёт пользователя в базе и выдаёт сайту сессию (длинный секретный токен на 30 дней).
+ *   3б. Без Telegram: аккаунт по логину и паролю (POST /auth/register, /auth/login). Пароль хранится
+ *      только как хеш scrypt с солью. Профиль (имя, UID, ник) лежит в базе: POST /profile, GET /me.
+ *   4. С этой сессией сайт создаёт заказы (POST /orders) и читает их (GET /orders).
+ *      Цены сервер считает сам по catalog.js, подделать сумму с сайта нельзя.
+ *   5. Владельцу бот присылает заказ с кнопками «В работу / Выполнен / Отменить».
+ *      Покупатель получает уведомление о смене статуса и видит заказы в боте («Мои заказы»).
  *
  * Переменные окружения:
  *   BOT_TOKEN     токен бота от @BotFather (обязательно)
+ *   DATABASE_URL  адрес базы PostgreSQL (в Railway: Variable Reference на Postgres → DATABASE_URL).
+ *                 Без неё сервер работает по-старому: вход есть, заказы на сервере отключены.
  *   ALLOW_ORIGIN  адрес сайта для CORS, например https://shop.example.com (по умолчанию *)
+ *   ADMIN_IDS     Telegram id владельца (или нескольких через запятую). Свой id покажет команда /id в боте.
  *   PORT          порт сервера (по умолчанию 8787)
- *   ADMIN_IDS     Telegram id владельца (или нескольких через запятую): сюда приходят заказы.
- *                 Свой id покажет команда /id в боте.
  *   TIMEZONE      часовой пояс для времени заказа (по умолчанию Europe/Moscow)
  *   SHOP_URL      адрес магазина для кнопки меню (по умолчанию https://nlsshop.vercel.app)
  *   CHANNEL_URL   адрес канала (по умолчанию https://t.me/PUBGM_NAMELESS)
  *   SUPPORT_URL   ссылка на поддержку, например https://t.me/ваш_ник (если не задана, кнопки нет)
+ *   LEGACY_ORDERS поставь 0, чтобы отключить старый приём заказов без входа (POST /order)
  *
  * Бот работает через getUpdates, поэтому у него не должен быть установлен webhook.
- * Сервер надо запускать по HTTPS (например, за nginx или Caddy).
  */
 const http = require('http');
 const crypto = require('crypto');
+let Pool = null;
+try { Pool = require('pg').Pool; } catch (e) { /* pg не установлен: работаем без базы */ }
+const CATALOG = require('./catalog.js');
 
 const TOKEN = process.env.BOT_TOKEN;
 const PORT = +process.env.PORT || 8787;
@@ -37,14 +44,18 @@ const ORIGINS = (process.env.ALLOW_ORIGIN || '*')
   .filter(Boolean);
 const ADMINS = (process.env.ADMIN_IDS || '').split(',').map(x => x.trim()).filter(x => /^\d+$/.test(x));
 const TZ = process.env.TIMEZONE || 'Europe/Moscow';
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const LEGACY_ORDERS = process.env.LEGACY_ORDERS !== '0';
 const TTL = 5 * 60 * 1000;
 const MAX_PENDING = 5000;
+const SESSION_TTL = 30 * 24 * 3600e3;
 
 if (!TOKEN) { console.error('Задай BOT_TOKEN'); process.exit(1); }
 
 const API = 'https://api.telegram.org/bot' + TOKEN;
-const pending = new Map(); // токен -> { exp, user }
+const pending = new Map(); // токен входа -> { exp, user }
 let botName = '';
+let pool = null;           // подключение к базе (null, если базы нет)
 
 async function tg(method, body) {
   const r = await fetch(API + '/' + method, {
@@ -58,6 +69,356 @@ async function tg(method, body) {
 function sweep() {
   const now = Date.now();
   for (const [k, v] of pending) if (v.exp < now) pending.delete(k);
+}
+
+const esc = v => String(v).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+function str(v, max) { return String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max); }
+const money = n => Number(n).toLocaleString('ru-RU') + ' ₽';
+const fmtDate = (ts, short) => new Date(Number(ts)).toLocaleString('ru-RU', short
+  ? { timeZone: TZ, day: '2-digit', month: '2-digit' }
+  : { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+/* ===== База данных (PostgreSQL). SQL написан просто, чтобы работал и в тестах ===== */
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS users (
+     id TEXT PRIMARY KEY,
+     tg_id TEXT NOT NULL UNIQUE,
+     username TEXT NOT NULL DEFAULT '',
+     first_name TEXT NOT NULL DEFAULT '',
+     created_at BIGINT NOT NULL,
+     last_login BIGINT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+     token_hash TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     created_at BIGINT NOT NULL,
+     expires_at BIGINT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)`,
+  `CREATE TABLE IF NOT EXISTS orders (
+     no TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     tg_id TEXT NOT NULL,
+     player_id TEXT NOT NULL,
+     player_name TEXT NOT NULL DEFAULT '',
+     pay TEXT NOT NULL,
+     uc BIGINT NOT NULL,
+     total BIGINT NOT NULL,
+     items TEXT NOT NULL,
+     status TEXT NOT NULL,
+     created_at BIGINT NOT NULL,
+     updated_at BIGINT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS orders_user ON orders (user_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS orders_tg ON orders (tg_id, created_at)`
+];
+
+// Дополнения к схеме для аккаунтов по паролю и профиля. Безопасно выполняются при каждом запуске.
+const MIGRATE = [
+  `ALTER TABLE users ALTER COLUMN tg_id DROP NOT NULL`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS login TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS login_key TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pw_hash TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pid TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS users_login_key ON users (login_key)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS users_pid ON users (pid)`
+];
+
+async function dbq(sql, params) { return (await pool.query(sql, params || [])).rows; }
+
+async function initDb() {
+  if (!DATABASE_URL) { console.warn('DATABASE_URL не задан: заказы на сервере и «Мои заказы» отключены'); return; }
+  if (!Pool) { console.error('Модуль pg не найден: выполни npm install. Заказы на сервере отключены'); return; }
+  const p = new Pool({ connectionString: DATABASE_URL, ssl: process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined });
+  p.on('error', e => console.error('pg:', e.message));
+  try {
+    for (const sql of SCHEMA) await p.query(sql);
+    for (const sql of MIGRATE) await p.query(sql);
+    pool = p;
+    console.log('База данных подключена');
+  } catch (e) {
+    console.error('Не удалось подключиться к базе:', e.message, '— заказы на сервере отключены');
+  }
+}
+
+const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
+const newId = () => crypto.randomBytes(12).toString('base64url');
+const isUnique = e => !!e && (e.code === '23505' || /UNIQUE constraint failed|duplicate key/i.test(String(e.message)));
+
+const PID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newPid() {
+  const b = crypto.randomBytes(8);
+  let r = ''; for (let i = 0; i < 8; i++) r += PID_ALPHABET[b[i] % 32];
+  return r;
+}
+
+async function upsertUser(u) {
+  const now = Date.now();
+  for (let i = 0; i < 3; i++) {
+    try {
+      const rows = await dbq(
+        `INSERT INTO users (id, tg_id, username, first_name, created_at, last_login, pid) VALUES ($1, $2, $3, $4, $5, $5, $6)
+         ON CONFLICT (tg_id) DO UPDATE SET username = $3, first_name = $4, last_login = $5, pid = COALESCE(users.pid, $6)
+         RETURNING id, tg_id, username, first_name`,
+        [newId(), String(u.id), str(u.username, 32), str(u.first_name, 64), now, newPid()]);
+      return rows[0];
+    } catch (e) { if (!isUnique(e)) throw e; }   // совпал случайный pid: пробуем другой
+  }
+  throw new Error('не удалось создать пользователя');
+}
+
+/* --- Пароли: scrypt с солью, сравнение за постоянное время --- */
+const scrypt = (pw, salt) => new Promise((res, rej) => crypto.scrypt(String(pw), salt, 64, (e, k) => e ? rej(e) : res(k)));
+const DUMMY_SALT = crypto.randomBytes(16);
+async function hashPw(pw) {
+  const salt = crypto.randomBytes(16);
+  return 's1$' + salt.toString('base64') + '$' + (await scrypt(pw, salt)).toString('base64');
+}
+async function checkPw(pw, stored) {
+  const p = String(stored || '').split('$');
+  if (p[0] !== 's1' || p.length !== 3) { await scrypt(pw, DUMMY_SALT); return false; }   // нет такого пользователя: тратим то же время
+  const want = Buffer.from(p[2], 'base64'), got = await scrypt(pw, Buffer.from(p[1], 'base64'));
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+const LOGIN_RE = /^[A-Za-z0-9_.-]{3,20}$/;
+const USER_COLS = `u.id, u.tg_id, u.username, u.first_name, u.login, u.pid, u.profile, u.created_at, (u.pw_hash IS NOT NULL) AS has_pw`;
+
+async function loadUser(id) {
+  const rows = await dbq(`SELECT ${USER_COLS} FROM users u WHERE u.id = $1`, [id]);
+  return rows[0] || null;
+}
+
+// у старых пользователей нет pid («ID профиля» на сайте): выдаём при первом обращении
+async function ensurePid(u) {
+  if (u.pid) return u.pid;
+  for (let i = 0; i < 5; i++) {
+    try {
+      const r = await dbq('UPDATE users SET pid = $1 WHERE id = $2 AND pid IS NULL RETURNING pid', [newPid(), u.id]);
+      if (r[0]) return r[0].pid;
+      const cur = await dbq('SELECT pid FROM users WHERE id = $1', [u.id]);
+      return (cur[0] && cur[0].pid) || '';
+    } catch (e) { if (!isUnique(e)) throw e; }
+  }
+  return '';
+}
+
+function cleanProfile(p) {
+  if (!p || typeof p !== 'object') return null;
+  let tg = str(p.tg, 33).replace(/^@/, '');
+  tg = /^[A-Za-z0-9_]{5,32}$/.test(tg) ? '@' + tg : '';
+  const accs = [];
+  for (const a of (Array.isArray(p.accs) ? p.accs : []).slice(0, 10)) {
+    const id = str(a && a.id, 12);
+    if (/^\d{6,12}$/.test(id) && !accs.some(x => x.id === id)) accs.push({ id, name: str(a.name, 20) });
+  }
+  return { name: str(p.name, 24), tg, accs };
+}
+
+async function userInfo(u) {
+  u.pid = await ensurePid(u);
+  let profile = null;
+  try { profile = cleanProfile(JSON.parse(u.profile)); } catch (e) { /* профиль ещё не сохранялся */ }
+  return {
+    id: u.tg_id || '', username: u.username || '', first_name: u.first_name || '',
+    login: u.login || '', pid: u.pid, createdAt: Number(u.created_at),
+    hasPassword: !!u.has_pw, tg: u.tg_id ? { id: u.tg_id, username: u.username || '' } : null,
+    profile
+  };
+}
+
+// null, если логин занят
+async function registerUser(login, pw) {
+  const hash = await hashPw(pw), now = Date.now(), key = login.toLowerCase();
+  for (let i = 0; i < 3; i++) {
+    try {
+      const rows = await dbq(
+        `INSERT INTO users (id, tg_id, username, first_name, created_at, last_login, login, login_key, pw_hash, pid)
+         VALUES ($1, NULL, '', '', $2, $2, $3, $4, $5, $6) RETURNING id`,
+        [newId(), now, login, key, hash, newPid()]);
+      return rows[0];
+    } catch (e) {
+      if (!isUnique(e)) throw e;
+      if ((await dbq('SELECT 1 AS x FROM users WHERE login_key = $1', [key])).length) return null;
+    }
+  }
+  throw new Error('не удалось создать аккаунт');
+}
+
+async function newSession(userId) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const now = Date.now();
+  await dbq('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
+    [hashTok(token), userId, now, now + SESSION_TTL]);
+  // держим не больше 10 последних сессий на человека
+  await dbq(`DELETE FROM sessions WHERE user_id = $1 AND token_hash NOT IN
+             (SELECT token_hash FROM sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 10)`, [userId]);
+  return token;
+}
+
+function bearer(req) {
+  const m = /^Bearer\s+([A-Za-z0-9_-]{20,100})$/.exec(String(req.headers.authorization || ''));
+  return m ? m[1] : '';
+}
+
+async function authUser(req) {
+  const t = bearer(req);
+  if (!pool || !t) return null;
+  const rows = await dbq(
+    `SELECT ${USER_COLS} FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.expires_at > $2`, [hashTok(t), Date.now()]);
+  return rows[0] || null;
+}
+
+/* ===== Заказы ===== */
+const STATUS = { new: 'Создан', work: 'В работе', done: 'Выполнен', cancel: 'Отменён' };
+const ICON = { new: '🆕', work: '🔧', done: '✅', cancel: '❌' };
+const PRICES = new Map(CATALOG.items.map(x => [x.l, x]));
+const ORDER_SELECT = `SELECT o.*, u.username, u.first_name, u.login FROM orders o JOIN users u ON u.id = o.user_id`;
+
+function mapOrder(r) {
+  let it = []; try { it = JSON.parse(r.items); } catch (e) { /* пусто */ }
+  return {
+    no: r.no, id: r.player_id, an: r.player_name || '', pay: r.pay,
+    uc: Number(r.uc), total: Number(r.total), status: r.status, st: STATUS[r.status] || r.status,
+    ts: Number(r.created_at), upd: Number(r.updated_at), it,
+    tgId: r.tg_id || '', username: r.username || '', firstName: r.first_name || '', login: r.login || ''
+  };
+}
+const publicOrder = o => ({ no: o.no, id: o.id, an: o.an, pay: o.pay, uc: o.uc, total: o.total, status: o.status, st: o.st, ts: o.ts, upd: o.upd, it: o.it });
+
+async function getOrder(no) {
+  const rows = await dbq(ORDER_SELECT + ' WHERE o.no = $1', [no]);
+  return rows[0] ? mapOrder(rows[0]) : null;
+}
+
+// Проверяем присланное сайтом и считаем всё по каталогу сервера: цены с сайта не берём на веру.
+function checkOrder(b) {
+  if (!b || typeof b !== 'object') return { error: 'bad order' };
+  const uid = str(b.uid, 20);
+  if (!/^\d{6,12}$/.test(uid)) return { error: 'bad order' };
+  const pay = str(b.pay, 30);
+  if (!CATALOG.pay.includes(pay)) return { error: 'bad order' };
+  if (!Array.isArray(b.items) || !b.items.length || b.items.length > 40) return { error: 'bad order' };
+  const merged = new Map();
+  for (const x of b.items) {
+    if (!x || typeof x !== 'object') return { error: 'bad order' };
+    const cat = PRICES.get(str(x.l, 80));
+    const q = Number(x.q);
+    if (!cat || !Number.isInteger(q) || q < 1 || q > 99) return { error: 'bad order' };
+    if (x.p !== undefined && Number(x.p) !== cat.p) return { error: 'prices' };   // сайт показывает старую цену
+    merged.set(cat.l, (merged.get(cat.l) || 0) + q);
+  }
+  const items = []; let uc = 0, total = 0;
+  for (const [l, q] of merged) {
+    if (q > 99) return { error: 'bad order' };
+    const cat = PRICES.get(l);
+    items.push({ l, q, p: cat.p }); uc += cat.u * q; total += cat.p * q;
+  }
+  return { order: { uid, an: str(b.an, 24), pay, items, uc, total } };
+}
+
+const ORDER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newOrderNo() {
+  const d = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: '2-digit', month: '2-digit', day: '2-digit' })
+    .format(new Date()).replace(/\D/g, '');
+  const b = crypto.randomBytes(6);
+  let r = ''; for (let i = 0; i < 6; i++) r += ORDER_ALPHABET[b[i] % 32];
+  return 'NLS-' + d + '-' + r;
+}
+
+async function createOrder(user, c) {
+  for (let i = 0; i < 5; i++) {
+    const no = newOrderNo(), now = Date.now();
+    try {
+      await dbq(`INSERT INTO orders (no, user_id, tg_id, player_id, player_name, pay, uc, total, items, status, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
+        [no, user.id, user.tg_id || '', c.uid, c.an, c.pay, c.uc, c.total, JSON.stringify(c.items), 'new', now]);
+      return getOrder(no);
+    } catch (e) { if (!isUnique(e)) throw e; }   // такой номер уже есть: пробуем другой
+  }
+  throw new Error('не удалось подобрать номер заказа');
+}
+
+function buyerLine(o) {
+  if (!o.tgId) return '👤 Покупатель: ' + esc(o.login || '—') + ' (вход по паролю, без Telegram)';
+  const name = o.username ? '@' + o.username : (o.firstName || 'Telegram ' + o.tgId);
+  return '👤 Покупатель: <a href="tg://user?id=' + o.tgId + '">' + esc(name) + '</a>';
+}
+
+function adminText(o) {
+  const lines = [
+    '🛒 <b>Заказ</b> <code>' + o.no + '</code>',
+    '🕒 ' + esc(fmtDate(o.ts)),
+    'Статус: ' + ICON[o.status] + ' <b>' + esc(o.st) + '</b>',
+    '',
+    '🎮 UID игрока: <code>' + o.id + '</code>' + (o.an ? ' (' + esc(o.an) + ')' : ''),
+    ...o.it.map(x => '• ' + esc(x.l) + ' × ' + x.q + ' — ' + money(x.p * x.q))
+  ];
+  if (o.uc) lines.push('Всего ' + o.uc.toLocaleString('ru-RU') + ' UC');
+  lines.push('', '💳 Оплата: ' + esc(o.pay), '💰 Сумма: <b>' + money(o.total) + '</b>', '', buyerLine(o));
+  return lines.join('\n');
+}
+
+function adminKeyboard(o) {
+  const b = (text, code) => ({ text, callback_data: 'o:' + code + ':' + o.no });
+  if (o.status === 'new') return { inline_keyboard: [[b('🔧 В работу', 'w'), b('✅ Выполнен', 'd')], [b('❌ Отменить', 'c')]] };
+  if (o.status === 'work') return { inline_keyboard: [[b('✅ Выполнен', 'd'), b('❌ Отменить', 'c')]] };
+  return { inline_keyboard: [[b('↩️ Вернуть в работу', 'w')]] };
+}
+
+function customerText(o) {
+  const n = '<code>' + o.no + '</code>';
+  if (o.status === 'new') return '✅ Заказ ' + n + ' принят. Статус можно смотреть здесь: /menu → «Мои заказы».';
+  if (o.status === 'work') return '🔧 Заказ ' + n + ' взят в работу.';
+  if (o.status === 'done') return '✅ Заказ ' + n + ' выполнен. Спасибо за покупку!';
+  return '❌ Заказ ' + n + ' отменён. Если это ошибка, напиши в поддержку.';
+}
+
+async function notifyAdmins(o) {
+  for (const id of ADMINS) {
+    try {
+      const r = await tg('sendMessage', { chat_id: id, text: adminText(o), parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: adminKeyboard(o) });
+      if (!r.ok) console.error('sendMessage ->', id, r.description);
+    } catch (e) { console.error('sendMessage ->', id, e.message); }
+  }
+}
+
+async function notifyCustomer(o) {
+  if (!o.tgId) return;   // аккаунт без Telegram: статус виден на сайте
+  try { await tg('sendMessage', { chat_id: o.tgId, text: customerText(o), parse_mode: 'HTML' }); }
+  catch (e) { console.error('customer:', e.message); }
+}
+
+// Кнопки под заказом у владельца: меняем статус, обновляем сообщение, пишем покупателю
+async function adminAction(cq, data) {
+  if (!ADMINS.includes(String(cq.from.id))) return { text: 'Недостаточно прав', show_alert: true };
+  const m = /^o:([wdc]):(NLS-\d{6}-[A-Z2-9]{6})$/.exec(data);
+  if (!m || !pool) return { text: 'Не получилось', show_alert: true };
+  const status = { w: 'work', d: 'done', c: 'cancel' }[m[1]];
+  const rows = await dbq('UPDATE orders SET status = $1, updated_at = $2 WHERE no = $3 AND status <> $1 RETURNING no', [status, Date.now(), m[2]]);
+  const o = await getOrder(m[2]);
+  if (!o) return { text: 'Заказ не найден', show_alert: true };
+  if (cq.message && cq.message.chat) {
+    await tg('editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, text: adminText(o), parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: adminKeyboard(o) }).catch(() => {});
+  }
+  if (!rows.length) return { text: 'Статус уже: ' + o.st };
+  await notifyCustomer(o);
+  return { text: 'Статус: ' + o.st };
+}
+
+async function myOrdersText(tgId) {
+  if (!pool) return '📦 <b>Мои заказы</b>\n\nПросмотр заказов пока недоступен.';
+  const rows = await dbq(ORDER_SELECT + ' WHERE o.tg_id = $1 ORDER BY o.created_at DESC LIMIT 10', [String(tgId)]);
+  if (!rows.length) return '📦 <b>Мои заказы</b>\n\nЗаказов пока нет. Оформи первый на сайте.';
+  const lines = rows.map(mapOrder).map(o => '• <code>' + o.no + '</code>\n   ' + fmtDate(o.ts, true) + ' · ' + money(o.total) + ' · ' + ICON[o.status] + ' ' + esc(o.st));
+  return '📦 <b>Мои заказы</b> (последние ' + rows.length + ')\n\n' + lines.join('\n');
+}
+
+async function adminOrdersText() {
+  if (!pool) return 'База данных не подключена.';
+  const rows = await dbq(ORDER_SELECT + ' ORDER BY o.created_at DESC LIMIT 10');
+  if (!rows.length) return 'Заказов пока нет.';
+  return '📋 <b>Последние заказы</b>\n\n' + rows.map(mapOrder).map(o =>
+    ICON[o.status] + ' <code>' + o.no + '</code> · ' + money(o.total) + '\n   ' + esc(o.st) + ' · ' + fmtDate(o.ts, true) + ' · ' + esc(o.username ? '@' + o.username : o.firstName || o.tgId)).join('\n');
 }
 
 /* ===== Меню бота: тексты и кнопки можно менять здесь ===== */
@@ -81,12 +442,12 @@ const TEXTS = {
 };
 
 function menuKeyboard() {
-  const rows = [
-    [{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }],
-    [{ text: '📖 Как заказать', callback_data: 'how' }, { text: '❓ Вопросы', callback_data: 'faq' }],
-    [{ text: '📢 Канал', url: CHANNEL_URL }]
-  ];
-  if (SUPPORT_URL) rows[2].push({ text: '💬 Поддержка', url: SUPPORT_URL });
+  const rows = [[{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }]];
+  if (pool) rows.push([{ text: '📦 Мои заказы', callback_data: 'my' }]);
+  rows.push([{ text: '📖 Как заказать', callback_data: 'how' }, { text: '❓ Вопросы', callback_data: 'faq' }]);
+  const last = [{ text: '📢 Канал', url: CHANNEL_URL }];
+  if (SUPPORT_URL) last.push({ text: '💬 Поддержка', url: SUPPORT_URL });
+  rows.push(last);
   return { inline_keyboard: rows };
 }
 const backKeyboard = { inline_keyboard: [[{ text: '← Назад в меню', callback_data: 'menu' }]] };
@@ -95,20 +456,30 @@ function showMenu(chatId) {
   return tg('sendMessage', { chat_id: chatId, text: TEXTS.menu, reply_markup: menuKeyboard() });
 }
 
-// Нажатия на кнопки меню: меняем текст того же сообщения
-async function handleCallback(cq) {
+// Кнопки меню: меняем текст того же сообщения
+async function menuAction(cq, key) {
   const msg = cq.message;
+  if (!msg || !msg.chat || msg.chat.type !== 'private') return;
+  const base = { chat_id: msg.chat.id, message_id: msg.message_id };
+  if (key === 'menu') {
+    await tg('editMessageText', { ...base, text: TEXTS.menu, reply_markup: menuKeyboard() });
+  } else if (key === 'how' || key === 'faq') {
+    await tg('editMessageText', { ...base, text: TEXTS[key], parse_mode: 'HTML', reply_markup: backKeyboard });
+  } else if (key === 'my') {
+    await tg('editMessageText', { ...base, text: await myOrdersText(cq.from.id), parse_mode: 'HTML', reply_markup: backKeyboard });
+  }
+}
+
+async function handleCallback(cq) {
+  let answer = {};
   try {
-    if (msg && msg.chat && msg.chat.type === 'private') {
-      const key = cq.data;
-      if (key === 'menu') {
-        await tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: TEXTS.menu, reply_markup: menuKeyboard() });
-      } else if (key === 'how' || key === 'faq') {
-        await tg('editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: TEXTS[key], parse_mode: 'HTML', reply_markup: backKeyboard });
-      }
-    }
+    const data = String(cq.data || '');
+    if (data.startsWith('o:')) answer = await adminAction(cq, data);
+    else await menuAction(cq, data);
+  } catch (e) {
+    console.error('callback:', e.message);
   } finally {
-    await tg('answerCallbackQuery', { callback_query_id: cq.id }); // убирает «часики» на кнопке
+    await tg('answerCallbackQuery', { callback_query_id: cq.id, ...answer }).catch(() => {}); // убирает «часики» на кнопке
   }
 }
 
@@ -123,6 +494,27 @@ async function handleLogin(m, token) {
   await tg('sendMessage', { chat_id: m.chat.id, text: 'Готово! Вернись на сайт: вход выполнен.' });
 }
 
+// Привязка Telegram к аккаунту по паролю: t.me/<бот>?start=link_<токен>
+async function handleLink(m, token) {
+  const p = pending.get(token);
+  const say = text => tg('sendMessage', { chat_id: m.chat.id, text });
+  if (!p || !p.link || p.exp < Date.now() || p.status) return say('Ссылка устарела. Вернись на сайт и нажми «Привязать Telegram» ещё раз.');
+  if (!pool) return say('Сервер сейчас не может сохранить привязку. Попробуй позже.');
+  const tgId = String(m.from.id), uname = str(m.from.username, 32);
+  try {
+    const r = await dbq('UPDATE users SET tg_id = $1, username = $2, first_name = $3 WHERE id = $4 AND tg_id IS NULL RETURNING id',
+      [tgId, uname, str(m.from.first_name, 64), p.link]);
+    if (!r.length) { p.status = 'taken'; return say('К этому аккаунту уже привязан Telegram.'); }
+    await dbq('UPDATE orders SET tg_id = $1 WHERE user_id = $2', [tgId, p.link]);   // старые заказы тоже попадут в «Мои заказы» бота
+    p.status = 'ok'; p.tg = { id: tgId, username: uname };
+    return say('Готово! Telegram привязан к аккаунту на сайте. Статусы заказов будут приходить сюда: /menu → «Мои заказы».');
+  } catch (e) {
+    if (!isUnique(e)) throw e;
+    p.status = 'taken';
+    return say('Этот Telegram уже привязан к другому аккаунту на сайте.');
+  }
+}
+
 async function handleUpdate(u) {
   if (u.callback_query) return handleCallback(u.callback_query);
   const m = u.message;
@@ -133,14 +525,14 @@ async function handleUpdate(u) {
   const login = text.match(/^\/start(?:@\w+)?\s+login_([A-Za-z0-9_-]{16,64})$/);
   if (login) return handleLogin(m, login[1]);
 
+  const link = text.match(/^\/start(?:@\w+)?\s+link_([A-Za-z0-9_-]{16,64})$/);
+  if (link) return handleLink(m, link[1]);
+
   // 2. Обычный /start (без параметра) и /menu: главное меню бота
   if (/^\/(?:start|menu)(?:@\w+)?(?:\s|$)/.test(text)) {
     await showMenu(m.chat.id);
     return;
   }
-
-  // 3. Сюда добавляй свои команды, например:
-  // if (/^\/help(?:@\w+)?$/.test(text)) { await tg('sendMessage', { chat_id: m.chat.id, text: '...' }); return; }
 
   // /id: показывает Telegram id (нужен для ADMIN_IDS)
   if (/^\/id(?:@\w+)?$/.test(text)) {
@@ -148,7 +540,15 @@ async function handleUpdate(u) {
     return;
   }
 
-  // 4. Всё остальное
+  // /orders: последние заказы (только для владельца)
+  if (/^\/orders(?:@\w+)?$/.test(text) && ADMINS.includes(String(m.from.id))) {
+    await tg('sendMessage', { chat_id: m.chat.id, parse_mode: 'HTML', text: await adminOrdersText() });
+    return;
+  }
+
+  // Сюда добавляй свои команды, например:
+  // if (/^\/help(?:@\w+)?$/.test(text)) { await tg('sendMessage', { chat_id: m.chat.id, text: '...' }); return; }
+
   await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Вот меню:', reply_markup: menuKeyboard() });
 }
 
@@ -158,7 +558,10 @@ async function pollUpdates() {
     try {
       const r = await tg('getUpdates', { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] });
       if (!r.ok) throw new Error(r.description || 'getUpdates failed');
-      for (const u of r.result) { offset = u.update_id + 1; await handleUpdate(u); }
+      for (const u of r.result) {
+        offset = u.update_id + 1;
+        try { await handleUpdate(u); } catch (e) { console.error('update:', e.message); }
+      }
     } catch (e) {
       console.error('Telegram:', e.message);
       await new Promise(res => setTimeout(res, 3000));
@@ -166,6 +569,7 @@ async function pollUpdates() {
   }
 }
 
+/* ===== HTTP ===== */
 function send(res, code, obj, req) {
   const reqOrigin = req && req.headers.origin;
   const allow = ORIGINS.includes('*') ? '*' : (ORIGINS.includes(reqOrigin) ? reqOrigin : ORIGINS[0]);
@@ -174,14 +578,149 @@ function send(res, code, obj, req) {
     'access-control-allow-origin': allow,
     'vary': 'Origin',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'content-type',
+    'access-control-allow-headers': 'content-type, authorization',
     'cache-control': 'no-store'
   });
   res.end(JSON.stringify(obj));
 }
 
-/* ===== Заказы: сайт шлёт заказ, бот пересылает его владельцу ===== */
-const esc = v => String(v).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0, big = false; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > limit) big = true; else chunks.push(c); });
+    req.on('end', () => big ? resolve(null) : resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req, res, limit) {
+  const raw = await readBody(req, limit || 10000);
+  if (raw === null) { send(res, 413, { error: 'too big' }, req); return undefined; }
+  try { return JSON.parse(raw); } catch (e) { send(res, 400, { error: 'bad json' }, req); return undefined; }
+}
+
+// Новый заказ от вошедшего покупателя
+async function handleNewOrder(req, res) {
+  const user = await authUser(req);
+  if (!user) return send(res, 401, { error: 'auth' }, req);
+  const body = await readJson(req, res); if (body === undefined) return;
+  const chk = checkOrder(body);
+  if (chk.error) return send(res, chk.error === 'prices' ? 409 : 400, { error: chk.error }, req);
+  const recent = await dbq('SELECT COUNT(*) AS n FROM orders WHERE user_id = $1 AND created_at > $2', [user.id, Date.now() - 3600e3]);
+  if (Number(recent[0].n) >= 10) return send(res, 429, { error: 'too many' }, req);
+  const o = await createOrder(user, chk.order);
+  console.log('Заказ ' + o.no + ' создан, покупатель ' + user.tg_id);
+  send(res, 200, { ok: true, order: publicOrder(o) }, req);
+  // уведомления идут после ответа сайту: заказ уже сохранён и не потеряется
+  if (!ADMINS.length) console.error('ADMIN_IDS не задан: владелец не получит уведомление о заказе ' + o.no);
+  await notifyAdmins(o);
+  await notifyCustomer(o);
+}
+
+/* ===== Аккаунты по логину и паролю, профиль, перенос старых данных ===== */
+const regHits = new Map(), loginIpHits = new Map(), loginFails = new Map();   // ключ -> { n, reset }
+const tooMany = (map, key, max) => { const h = map.get(key); return !!h && Date.now() <= h.reset && h.n >= max; };
+function bump(map, key, win) {
+  const now = Date.now(); let h = map.get(key);
+  if (!h || now > h.reset) { h = { n: 0, reset: now + win }; map.set(key, h); }
+  h.n++;
+}
+function sweepAuth() {
+  const now = Date.now();
+  for (const m of [regHits, loginIpHits, loginFails]) for (const [k, v] of m) if (v.reset < now) m.delete(k);
+}
+
+async function sessionReply(res, req, userId, extra) {
+  const session = await newSession(userId);
+  const u = await loadUser(userId);
+  return send(res, 200, { ok: true, session, user: await userInfo(u), ...extra }, req);
+}
+
+async function handleRegister(req, res) {
+  if (!pool) return send(res, 503, { error: 'no db' }, req);
+  const ip = clientIp(req);
+  if (tooMany(regHits, ip, 10)) return send(res, 429, { error: 'too many' }, req);
+  const b = await readJson(req, res); if (b === undefined) return;
+  const login = str(b && b.login, 20), pw = String((b && b.password) || '');
+  if (!LOGIN_RE.test(login)) return send(res, 400, { error: 'bad login' }, req);
+  if (pw.length < 6 || pw.length > 64) return send(res, 400, { error: 'bad password' }, req);
+  bump(regHits, ip, 3600e3);
+  const u = await registerUser(login, pw);
+  if (!u) return send(res, 409, { error: 'taken' }, req);
+  return sessionReply(res, req, u.id);
+}
+
+async function handlePwLogin(req, res) {
+  if (!pool) return send(res, 503, { error: 'no db' }, req);
+  const ip = clientIp(req);
+  const b = await readJson(req, res); if (b === undefined) return;
+  const login = str(b && b.login, 20), pw = String((b && b.password) || '').slice(0, 200), key = login.toLowerCase();
+  if (tooMany(loginIpHits, ip, 30) || tooMany(loginFails, key, 10)) return send(res, 429, { error: 'too many' }, req);
+  const rows = LOGIN_RE.test(login) ? await dbq('SELECT id, pw_hash FROM users WHERE login_key = $1', [key]) : [];
+  const ok = await checkPw(pw, rows[0] && rows[0].pw_hash);
+  if (!rows[0] || !ok) {
+    bump(loginFails, key, 600e3); bump(loginIpHits, ip, 600e3);
+    return send(res, 401, { error: 'bad credentials' }, req);   // один и тот же ответ для «нет логина» и «неверный пароль»
+  }
+  loginFails.delete(key);
+  await dbq('UPDATE users SET last_login = $1 WHERE id = $2', [Date.now(), rows[0].id]);
+  return sessionReply(res, req, rows[0].id);
+}
+
+async function handleChangePassword(req, res) {
+  const user = await authUser(req);
+  if (!user) return send(res, 401, { error: 'auth' }, req);
+  const b = await readJson(req, res); if (b === undefined) return;
+  const cur = String((b && b.current) || '').slice(0, 200), next = String((b && b.next) || '');
+  if (next.length < 6 || next.length > 64) return send(res, 400, { error: 'bad password' }, req);
+  const fkey = 'u:' + user.id;
+  if (tooMany(loginFails, fkey, 10)) return send(res, 429, { error: 'too many' }, req);
+  const rows = await dbq('SELECT pw_hash FROM users WHERE id = $1', [user.id]);
+  if (!rows[0] || !rows[0].pw_hash) return send(res, 400, { error: 'no password' }, req);   // вход только через Telegram
+  if (!(await checkPw(cur, rows[0].pw_hash))) { bump(loginFails, fkey, 600e3); return send(res, 403, { error: 'bad credentials' }, req); }
+  loginFails.delete(fkey);
+  await dbq('UPDATE users SET pw_hash = $1 WHERE id = $2', [await hashPw(next), user.id]);
+  await dbq('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2', [user.id, hashTok(bearer(req))]);   // остальные устройства выходят
+  return send(res, 200, { ok: true }, req);
+}
+
+async function handleProfile(req, res) {
+  const user = await authUser(req);
+  if (!user) return send(res, 401, { error: 'auth' }, req);
+  const b = await readJson(req, res); if (b === undefined) return;
+  const p = cleanProfile(b);
+  if (!p) return send(res, 400, { error: 'bad profile' }, req);
+  await dbq('UPDATE users SET profile = $1 WHERE id = $2', [JSON.stringify(p), user.id]);
+  return send(res, 200, { ok: true, profile: p }, req);
+}
+
+// Перенос данных, которые раньше жили только в браузере: профиль (если на сервере пуст) и история заказов.
+// Уведомлений владельцу нет, уже существующие номера не трогаем.
+async function handleImport(req, res) {
+  const user = await authUser(req);
+  if (!user) return send(res, 401, { error: 'auth' }, req);
+  const b = await readJson(req, res, 200000); if (b === undefined) return;
+  if (!b || typeof b !== 'object') return send(res, 400, { error: 'bad import' }, req);
+  const cp = cleanProfile(b.profile);
+  if (cp && (cp.name || cp.tg || cp.accs.length))
+    await dbq('UPDATE users SET profile = $1 WHERE id = $2 AND profile IS NULL', [JSON.stringify(cp), user.id]);
+  let room = 500 - Number((await dbq('SELECT COUNT(*) AS n FROM orders WHERE user_id = $1', [user.id]))[0].n), added = 0;
+  const now = Date.now();
+  for (const x of (Array.isArray(b.orders) ? b.orders : []).slice(0, 100)) {
+    if (room <= 0) break;
+    const o = cleanLegacy(x);
+    if (!o) continue;
+    const ts = Number(x.ts), at = Number.isFinite(ts) && ts > 1.5e12 && ts <= now ? Math.floor(ts) : now;
+    const r = await dbq(
+      `INSERT INTO orders (no, user_id, tg_id, player_id, player_name, pay, uc, total, items, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'new', $10, $10) ON CONFLICT (no) DO NOTHING RETURNING no`,
+      [o.no, user.id, user.tg_id || '', o.id, o.an, o.pay, o.uc, o.total, JSON.stringify(o.it), at]);
+    if (r.length) { added++; room--; }
+  }
+  return send(res, 200, { ok: true, added }, req);
+}
+
+/* --- Старый приём заказов без входа (для аккаунтов по логину и паролю), пока они не перенесены на сервер --- */
 const seen = new Map();   // номер заказа -> когда забыть (защита от дублей)
 const hits = new Map();   // ip -> { n, reset } (ограничение частоты)
 let globalHits = { n: 0, reset: 0 };
@@ -206,18 +745,7 @@ function sweepOrders() {
   for (const [k, v] of hits) if (v.reset < now) hits.delete(k);
 }
 
-function readBody(req, limit) {
-  return new Promise((resolve, reject) => {
-    let size = 0, big = false; const chunks = [];
-    req.on('data', c => { size += c.length; if (size > limit) big = true; else chunks.push(c); });
-    req.on('end', () => big ? resolve(null) : resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
-}
-
-function str(v, max) { return String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max); }
-
-function cleanOrder(b) {
+function cleanLegacy(b) {
   if (!b || typeof b !== 'object') return null;
   const no = str(b.no, 40);
   if (!/^NLS-\d{6}-[A-Z2-9]{6}$/.test(no)) return null;
@@ -245,12 +773,11 @@ function cleanOrder(b) {
   };
 }
 
-function orderText(o) {
-  const money = n => n.toLocaleString('ru-RU') + ' ₽';
-  const when = new Date().toLocaleString('ru-RU', { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+function legacyText(o) {
   const lines = [
     '🛒 <b>Новый заказ</b> <code>' + o.no + '</code>',
-    '🕒 ' + esc(when),
+    '🕒 ' + esc(fmtDate(Date.now())),
+    '⚠️ Без входа через Telegram: данные не проверены',
     '',
     '🎮 UID игрока: <code>' + o.id + '</code>' + (o.an ? ' (' + esc(o.an) + ')' : ''),
     ...o.it.map(x => '• ' + esc(x.l) + ' × ' + x.q + ' — ' + money(x.p * x.q)),
@@ -263,64 +790,129 @@ function orderText(o) {
   return lines.join('\n');
 }
 
-async function handleOrder(req, res) {
-  try {
-    if (limited(clientIp(req))) return send(res, 429, { error: 'too many' }, req);
-    const raw = await readBody(req, 10000);
-    if (raw === null) return send(res, 413, { error: 'too big' }, req);
-    let body; try { body = JSON.parse(raw); } catch (e) { return send(res, 400, { error: 'bad json' }, req); }
-    const o = cleanOrder(body);
-    if (!o) return send(res, 400, { error: 'bad order' }, req);
-    sweepOrders();
-    if (seen.has(o.no)) return send(res, 200, { ok: true, dup: true }, req);   // повторная отправка того же заказа
-    if (!ADMINS.length) { console.error('ADMIN_IDS не задан: заказ ' + o.no + ' некому отправить'); return send(res, 503, { error: 'no admin' }, req); }
-    let okCount = 0;
-    for (const id of ADMINS) {
-      try {
-        const r = await tg('sendMessage', { chat_id: id, text: orderText(o), parse_mode: 'HTML', disable_web_page_preview: true });
-        if (r.ok) okCount++; else console.error('sendMessage ->', id, r.description);
-      } catch (e) { console.error('sendMessage ->', id, e.message); }
-    }
-    if (!okCount) return send(res, 502, { error: 'telegram' }, req);
-    seen.set(o.no, Date.now() + 24 * 3600e3);
-    console.log('Заказ ' + o.no + ' отправлен (' + okCount + '/' + ADMINS.length + ')');
-    return send(res, 200, { ok: true }, req);
-  } catch (e) {
-    console.error('order:', e.message);
-    return send(res, 500, { error: 'server' }, req);
+async function handleLegacyOrder(req, res) {
+  if (!LEGACY_ORDERS) return send(res, 410, { error: 'disabled' }, req);
+  if (limited(clientIp(req))) return send(res, 429, { error: 'too many' }, req);
+  const body = await readJson(req, res); if (body === undefined) return;
+  const o = cleanLegacy(body);
+  if (!o) return send(res, 400, { error: 'bad order' }, req);
+  sweepOrders();
+  if (seen.has(o.no)) return send(res, 200, { ok: true, dup: true }, req);   // повторная отправка того же заказа
+  if (!ADMINS.length) { console.error('ADMIN_IDS не задан: заказ ' + o.no + ' некому отправить'); return send(res, 503, { error: 'no admin' }, req); }
+  let okCount = 0;
+  for (const id of ADMINS) {
+    try {
+      const r = await tg('sendMessage', { chat_id: id, text: legacyText(o), parse_mode: 'HTML', disable_web_page_preview: true });
+      if (r.ok) okCount++; else console.error('sendMessage ->', id, r.description);
+    } catch (e) { console.error('sendMessage ->', id, e.message); }
   }
+  if (!okCount) return send(res, 502, { error: 'telegram' }, req);
+  seen.set(o.no, Date.now() + 24 * 3600e3);
+  console.log('Заказ ' + o.no + ' отправлен без входа (' + okCount + '/' + ADMINS.length + ')');
+  return send(res, 200, { ok: true }, req);
 }
 
-const server = http.createServer((req, res) => {
+async function route(req, res) {
   const url = new URL(req.url, 'http://localhost');
-  if (url.pathname !== '/') console.log(req.method, url.pathname, 'origin=' + (req.headers.origin || '-'), 'allowed=' + ORIGINS.join('|'));
+  const path = url.pathname;
+  if (!['/', '/tg/poll', '/tg/link/poll', '/me'].includes(path)) console.log(req.method, path, 'origin=' + (req.headers.origin || '-'), 'allowed=' + ORIGINS.join('|'));
   if (req.method === 'OPTIONS') return send(res, 204, {}, req);
-  if (req.method === 'GET' && url.pathname === '/') return send(res, 200, { ok: true }, req); // для проверки работы (UptimeRobot)
-  if (req.method === 'POST' && url.pathname === '/tg/start') {
+  if (req.method === 'GET' && path === '/') return send(res, 200, { ok: true, db: !!pool }, req); // для проверки работы (UptimeRobot)
+
+  if (req.method === 'POST' && path === '/tg/start') {
     sweep();
     if (pending.size >= MAX_PENDING) return send(res, 429, { error: 'busy' }, req);
     const token = crypto.randomBytes(24).toString('base64url');
     pending.set(token, { exp: Date.now() + TTL, user: null });
     return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=login_' + token }, req);
   }
-  if (req.method === 'GET' && url.pathname === '/tg/poll') {
+
+  if (req.method === 'GET' && path === '/tg/poll') {
     const token = url.searchParams.get('token') || '';
     const p = pending.get(token);
     if (!p || p.exp < Date.now()) { pending.delete(token); return send(res, 200, { status: 'expired' }, req); }
     if (!p.user) return send(res, 200, { status: 'pending' }, req);
     pending.delete(token); // одноразовый
-    return send(res, 200, { status: 'ok', user: p.user }, req);
+    const out = { status: 'ok', user: p.user };
+    if (pool) {
+      try {
+        const u = await upsertUser(p.user);
+        out.session = await newSession(u.id);
+      } catch (e) { console.error('session:', e.message); }   // без сессии сайт работает по-старому
+    }
+    return send(res, 200, out, req);
   }
-  if (req.method === 'POST' && url.pathname === '/order') return handleOrder(req, res);
+
+  if (req.method === 'GET' && path === '/me') {
+    const u = await authUser(req);
+    if (!u) return send(res, 401, { error: 'auth' }, req);
+    return send(res, 200, { user: await userInfo(u) }, req);
+  }
+
+  if (req.method === 'POST' && path === '/tg/link') {
+    const u = await authUser(req);
+    if (!u) return send(res, 401, { error: 'auth' }, req);
+    if (u.tg_id) return send(res, 400, { error: 'already' }, req);
+    sweep();
+    if (pending.size >= MAX_PENDING) return send(res, 429, { error: 'busy' }, req);
+    const token = crypto.randomBytes(24).toString('base64url');
+    pending.set(token, { exp: Date.now() + TTL, user: null, link: u.id });
+    return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=link_' + token }, req);
+  }
+
+  if (req.method === 'GET' && path === '/tg/link/poll') {
+    const u = await authUser(req);
+    if (!u) return send(res, 401, { error: 'auth' }, req);
+    const token = url.searchParams.get('token') || '';
+    const p = pending.get(token);
+    if (!p || p.link !== u.id || p.exp < Date.now()) return send(res, 200, { status: 'expired' }, req);
+    if (!p.status) return send(res, 200, { status: 'pending' }, req);
+    pending.delete(token);
+    return send(res, 200, { status: p.status, tg: p.tg || null }, req);
+  }
+
+  if (req.method === 'POST' && path === '/auth/register') return handleRegister(req, res);
+  if (req.method === 'POST' && path === '/auth/login') return handlePwLogin(req, res);
+  if (req.method === 'POST' && path === '/auth/password') return handleChangePassword(req, res);
+  if (req.method === 'POST' && path === '/profile') return handleProfile(req, res);
+  if (req.method === 'POST' && path === '/import') return handleImport(req, res);
+
+  if (req.method === 'POST' && path === '/logout') {
+    const t = bearer(req);
+    if (pool && t) await dbq('DELETE FROM sessions WHERE token_hash = $1', [hashTok(t)]);
+    return send(res, 200, { ok: true }, req);
+  }
+
+  if (path === '/orders' && (req.method === 'GET' || req.method === 'POST')) {
+    if (!pool) return send(res, 503, { error: 'no db' }, req);
+    if (req.method === 'POST') return handleNewOrder(req, res);
+    const u = await authUser(req);
+    if (!u) return send(res, 401, { error: 'auth' }, req);
+    const rows = await dbq(ORDER_SELECT + ' WHERE o.user_id = $1 ORDER BY o.created_at DESC LIMIT 100', [u.id]);
+    return send(res, 200, { orders: rows.map(mapOrder).map(publicOrder) }, req);
+  }
+
+  if (req.method === 'POST' && path === '/order') return handleLegacyOrder(req, res);
+
   send(res, 404, { error: 'not found' }, req);
+}
+
+const server = http.createServer((req, res) => {
+  route(req, res).catch(e => {
+    console.error('http:', e.message);
+    try { if (!res.headersSent) send(res, 500, { error: 'server' }, req); } catch (e2) { /* соединение закрыто */ }
+  });
 });
 
 (async () => {
   const me = await tg('getMe');
   if (!me.ok) { console.error('Неверный BOT_TOKEN:', me.description); process.exit(1); }
   botName = me.result.username;
+  await initDb();
   tg('setMyCommands', { commands: [{ command: 'start', description: 'Главное меню' }] }).catch(() => {});
   if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
-  server.listen(PORT, () => console.log('Сервер входа запущен на порту ' + PORT + ', бот @' + botName));
+  setInterval(sweepAuth, 600e3).unref();
+  setInterval(() => { if (pool) dbq('DELETE FROM sessions WHERE expires_at < $1', [Date.now()]).catch(() => {}); }, 3600e3).unref();
+  server.listen(PORT, () => console.log('Сервер запущен на порту ' + PORT + ', бот @' + botName));
   pollUpdates();
 })();
