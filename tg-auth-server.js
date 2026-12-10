@@ -530,12 +530,20 @@ const SECTIONS = [
   { k: 'UC', i: '💰' }, { k: 'Royal Pass', i: '👑' }, { k: 'Bonus Pass', i: '🎁' },
   { k: 'Prize Pass', i: '🏅' }, { k: 'Prime', i: '⭐' }, { k: 'Bentley', i: '🚗' }
 ];
+/* Выбор способа оплаты: две кнопки рядом (подписи короткие, чтобы Telegram их не обрезал). Показываем везде, где в корзине уже что-то есть. */
+function payRow() {
+  if (!pool) return [{ text: '🌐 Оплатить на сайте', callback_data: 'pw' }];
+  return [{ text: '💳 Оплатить тут', callback_data: 'pt' }, { text: '🌐 На сайте', callback_data: 'pw' }];
+}
 function shopKeyboard(tgId) {
   const rows = [];
   for (let i = 0; i < SECTIONS.length; i += 2)
     rows.push(SECTIONS.slice(i, i + 2).map((s, j) => ({ text: s.i + ' ' + s.k, callback_data: 'sec:' + (i + j) })));
-  rows.push([{ text: cartButtonText(cartInfo(tgId)), callback_data: 'cart' }]);
-  rows.push([{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '← Назад в меню', callback_data: 'menu' }]);
+  const info = cartInfo(tgId);
+  rows.push([{ text: cartButtonText(info), callback_data: 'cart' }]);
+  if (info.n) rows.push(payRow());
+  else rows.push([{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }]);
+  rows.push([{ text: '← Назад в меню', callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
 function sectionText(sec) {
@@ -574,8 +582,7 @@ function cartText(tgId) {
 }
 function cartKeyboard(tgId) {
   if (!cartInfo(tgId).n) return { inline_keyboard: [[{ text: '🛍 Товары', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]] };
-  const rows = [[{ text: '🌐 Оплатить на сайте', callback_data: 'pw' }]];
-  if (pool) rows.push([{ text: '💳 Оплатить тут', callback_data: 'pt' }]);
+  const rows = [payRow()];
   rows.push([{ text: '🗑 Сбросить корзину', callback_data: 'rst' }], [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
@@ -585,15 +592,22 @@ function sectionKeyboard(secIdx, tgId) {
   const sec = SECTIONS[secIdx], c = getCart(tgId, false);
   const items = CATALOG.items.map((x, i) => ({ x, i })).filter(o => o.x.c === sec.k).sort((a, b) => a.x.p - b.x.p);
   const rows = [];
-  for (let i = 0; i < items.length; i += 2)
-    rows.push(items.slice(i, i + 2).map(o => {
-      const q = c && c.items.get(o.x.l);
-      return { text: (q ? q + '× ' : '') + o.x.l + ' · ' + money(o.x.p), callback_data: 'a:' + o.i };
-    }));
+  // Telegram обрезает длинный текст кнопки многоточием, а в ряду из двух кнопок помещается ~17 знаков (с префиксом «99× »).
+  // Короткие подписи ставим по две в ряд, остальные по одной на всю ширину; «300 + 25 UC» пишем как «300+25 UC».
+  const btns = items.map(o => {
+    const q = c && c.items.get(o.x.l), base = o.x.l.replace(/ \+ /g, '+') + ' · ' + money(o.x.p);
+    return { text: (q ? q + '× ' : '') + base, callback_data: 'a:' + o.i, n: base.length };
+  });
+  const SHORT = 13;   // длина без префикса «99× » (4 знака): пару решаем по ней, чтобы раскладка не прыгала при добавлении
+  for (let i = 0; i < btns.length;) {
+    if (btns[i].n <= SHORT && i + 1 < btns.length && btns[i + 1].n <= SHORT) { rows.push([btns[i], btns[i + 1]].map(b => ({ text: b.text, callback_data: b.callback_data }))); i += 2; }
+    else { rows.push([{ text: btns[i].text, callback_data: btns[i].callback_data }]); i++; }
+  }
   const info = cartInfo(tgId);
-  const cartRow = [{ text: cartButtonText(info), callback_data: 'cart' }];
-  if (info.n) cartRow.push({ text: '🗑 Сбросить', callback_data: 'rs:' + secIdx });
-  rows.push(cartRow, [{ text: '🌐 Открыть сайт', url: SHOP_URL }], [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
+  rows.push([{ text: cartButtonText(info), callback_data: 'cart' }]);
+  if (info.n) rows.push(payRow(), [{ text: '🗑 Сбросить корзину', callback_data: 'rs:' + secIdx }]);
+  else rows.push([{ text: '🌐 Открыть сайт', url: SHOP_URL }]);
+  rows.push([{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
 
