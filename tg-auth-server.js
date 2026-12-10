@@ -78,7 +78,7 @@ function sweep() {
 const esc = v => String(v).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 function str(v, max) { return String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max); }
 const money = n => Number(n).toLocaleString('ru-RU') + ' ₽';
-const fmtDate = (ts, short) => new Date(Number(ts)).toLocaleString('ru-RU', short
+const fmtDate = (ts, short, lang) => new Date(Number(ts)).toLocaleString(lang === 'en' ? 'en-GB' : 'ru-RU', short
   ? { timeZone: TZ, day: '2-digit', month: '2-digit' }
   : { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -126,7 +126,11 @@ const SCHEMA = [
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS orders_user ON orders (user_id, created_at)`,
-  `CREATE INDEX IF NOT EXISTS orders_tg ON orders (tg_id, created_at)`
+  `CREATE INDEX IF NOT EXISTS orders_tg ON orders (tg_id, created_at)`,
+  // язык бота, выбранный пользователем (ru / en)
+  `CREATE TABLE IF NOT EXISTS bot_langs (
+     tg_id TEXT PRIMARY KEY,
+     lang TEXT NOT NULL)`
 ];
 
 const TZ_SQL = TZ.replace(/[^A-Za-z0-9_\/+-]/g, '') || 'Europe/Moscow';
@@ -448,12 +452,9 @@ function adminKeyboard(o) {
   return { inline_keyboard: [[b('↩️ Вернуть в работу', 'w')]] };
 }
 
-function customerText(o) {
-  const n = '<code>' + o.no + '</code>';
-  if (o.status === 'new') return '✅ Заказ ' + n + ' принят. Статус можно смотреть здесь: /menu → «Мои заказы».';
-  if (o.status === 'work') return '🔧 Заказ ' + n + ' взят в работу.';
-  if (o.status === 'done') return '✅ Заказ ' + n + ' выполнен. Спасибо за покупку!';
-  return '❌ Заказ ' + n + ' отменён. Если это ошибка, напиши в поддержку.';
+function customerText(o, lang) {
+  const cu = tr(lang, 'cu');
+  return (cu[o.status] || cu.cancel)('<code>' + o.no + '</code>');
 }
 
 async function notifyAdmins(o) {
@@ -467,7 +468,10 @@ async function notifyAdmins(o) {
 
 async function notifyCustomer(o) {
   if (!o.tgId) return;   // аккаунт без Telegram: статус виден на сайте
-  try { await tg('sendMessage', { chat_id: o.tgId, text: customerText(o), parse_mode: 'HTML' }); }
+  try {
+    await ensureLang(o.tgId);
+    await tg('sendMessage', { chat_id: o.tgId, text: customerText(o, L(o.tgId)), parse_mode: 'HTML' });
+  }
   catch (e) { console.error('customer:', e.message); }
 }
 
@@ -489,14 +493,6 @@ async function adminAction(cq, data) {
   return { text: 'Статус: ' + o.st };
 }
 
-async function myOrdersText(tgId) {
-  if (!pool) return '📦 <b>Мои заказы</b>\n\nПросмотр заказов пока недоступен.';
-  const rows = await dbq(ORDER_SELECT + ' WHERE o.tg_id = $1 ORDER BY o.created_at DESC LIMIT 10', [String(tgId)]);
-  if (!rows.length) return '📦 <b>Мои заказы</b>\n\nЗаказов пока нет. Оформи первый на сайте.';
-  const lines = rows.map(mapOrder).map(o => '• <code>' + o.no + '</code>\n   ' + fmtDate(o.ts, true) + ' · ' + money(o.total) + ' · ' + ICON[o.status] + ' ' + esc(o.st));
-  return '📦 <b>Мои заказы</b> (последние ' + rows.length + ')\n\n' + lines.join('\n');
-}
-
 async function adminOrdersText() {
   if (!pool) return 'База данных не подключена.';
   const rows = await dbq(ORDER_SELECT + ' ORDER BY o.created_at DESC LIMIT 10');
@@ -505,25 +501,200 @@ async function adminOrdersText() {
     ICON[o.status] + ' <code>' + o.no + '</code> · ' + money(o.total) + '\n   ' + esc(o.st) + ' · ' + fmtDate(o.ts, true) + ' · ' + esc(o.username ? '@' + o.username : o.firstName || o.tgId)).join('\n');
 }
 
-/* ===== Меню бота: тексты и кнопки можно менять здесь ===== */
+/* ===== Язык бота: ru / en. Выбор хранится в таблице bot_langs (и в памяти). Тексты ниже: I18N.ru и I18N.en с одинаковыми ключами. ===== */
+const LANGS = ['ru', 'en'];
+const langs = new Map();   // Telegram id -> 'ru' | 'en' | null (null: язык ещё не выбирали)
+const L = tgId => langs.get(String(tgId)) || 'ru';
+const hasLang = tgId => !!langs.get(String(tgId));
+async function ensureLang(tgId) {
+  const key = String(tgId);
+  if (langs.has(key)) return;
+  let v = null;
+  if (pool) {
+    try {
+      const r = await dbq('SELECT lang FROM bot_langs WHERE tg_id = $1', [key]);
+      v = r[0] && LANGS.includes(r[0].lang) ? r[0].lang : null;
+    } catch (e) { console.error('lang:', e.message); return; }   // не запоминаем сбой: попробуем в следующий раз
+  }
+  if (langs.size > 50000) langs.clear();
+  langs.set(key, v);
+}
+async function setLang(tgId, lang) {
+  if (!LANGS.includes(lang)) return;
+  langs.set(String(tgId), lang);
+  if (!pool) return;
+  try {
+    await dbq('INSERT INTO bot_langs (tg_id, lang) VALUES ($1, $2) ON CONFLICT (tg_id) DO UPDATE SET lang = EXCLUDED.lang', [String(tgId), lang]);
+  } catch (e) { console.error('setLang:', e.message); }
+}
+
+// Названия, которые хранятся в заказе по-русски, на английском показываем переведёнными (в базе остаётся оригинал)
+const PAY_EN = { 'Карта РФ': 'Russian card', 'СБП': 'SBP', 'Крипто': 'Crypto', 'Кошелёк': 'Wallet' };
+const STATUS_EN = { new: 'Created', work: 'In progress', done: 'Completed', cancel: 'Cancelled' };
+const payName = (p, lang) => (lang === 'en' ? PAY_EN[p] || p : p);
+const stName = (s, lang) => (lang === 'en' ? STATUS_EN[s] : STATUS[s]) || s;
+const nm = (l, lang) => (lang === 'en'
+  ? String(l).replace(/^(\d+) жетон\S* Bentley$/, (m, n) => n + ' Bentley token' + (n === '1' ? '' : 's'))
+  : String(l));
+const mny = (n, lang) => Number(n).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU') + ' ₽';
+
+const I18N = {
+  ru: {
+    menu: 'Привет! Это бот магазина NLS 👋\n\nUC и пропуски для PUBG Mobile. Выбери, что нужно:',
+    how: '📖 <b>Как заказать</b>\n\n' +
+      '1. Открой магазин по кнопке «Открыть сайт магазина».\n' +
+      '2. Выбери UC или пропуски, количество можно менять.\n' +
+      '3. Войди через Telegram или создай аккаунт.\n' +
+      '4. Введи игровой UID (пароль от игры не нужен) и выбери способ оплаты.\n' +
+      '5. Нажми «Оформить заказ» и сохрани номер заказа.',
+    faq: '❓ <b>Частые вопросы</b>\n\n' +
+      '<b>Нужен ли пароль от игры?</b>\nНет, нужен только игровой UID.\n\n' +
+      '<b>Где взять UID?</b>\nВ PUBG Mobile он указан в профиле игрока, рядом с ником.\n\n' +
+      '<b>Как войти на сайт?</b>\nНажми «Войти через Telegram» на сайте, затем Start у этого бота.',
+    btnSite: '🛒 Открыть сайт магазина', btnSiteShort: '🌐 Открыть сайт',
+    btnShop: '🛍 Товары', btnCart: '🧺 Корзина', btnMy: '📦 Мои заказы', btnHow: '📖 Как заказать', btnFaq: '❓ Вопросы',
+    btnChannel: '📢 Канал', btnSupport: '💬 Поддержка', btnLang: '🌐 Язык / Language',
+    btnBackMenu: '← Назад в меню', btnMenu: '🏠 Меню', btnSections: '← К разделам', btnToCart: '← К корзине',
+    btnReset: '🗑 Сбросить корзину', btnPayHere: '💳 Оплатить тут', btnPayWebShort: '🌐 На сайте', btnPayWeb: '🌐 Оплатить на сайте',
+    btnOpenWithCart: '🌐 Открыть магазин с корзиной', btnCancel: '❌ Отмена', btnSkip: 'Пропустить',
+    btnOtherUid: '✏️ Другой UID', btnCreate: '✅ Создать заказ', btnEdit: '✏️ Изменить данные',
+    cartWord: 'Корзина',
+    shopTitle: '🛍 <b>Товары</b>\n\nВыбери раздел:',
+    sectionText: k => '<b>' + k + '</b>\n\nНажми на товар, чтобы добавить его в корзину. Каждое нажатие добавляет ещё одну штуку.',
+    cartEmpty: '🧺 <b>Корзина</b>\n\nПока пусто. Открой «🛍 Товары» и нажимай на нужные позиции.',
+    cartHead: '🧺 <b>Корзина</b>\n\n',
+    total: 'Итого',
+    cartHow: db => '\n\nКак оформить? На сайте корзина откроется сама, вход выполнится через этот Telegram.' + (db ? ' Или оформи заказ прямо здесь, в боте.' : ''),
+    alCartEmpty: 'Корзина пуста', alCartCleared: 'Корзина очищена',
+    alItemGone: 'Товар не найден. Открой раздел заново.',
+    alMaxItems: n => 'В корзине уже ' + n + ' разных позиций. Оформи заказ или сбрось корзину.',
+    alMaxQty: n => 'Максимум ' + n + ' шт. одной позиции.',
+    added: (l, q, sum) => '✅ ' + l + ' × ' + q + '. В корзине: ' + sum,
+    alNoPayHere: 'Оформление в боте сейчас недоступно. Используй сайт.',
+    alDlgExpired: 'Оформление закончилось. Открой «🧺 Корзина» и начни заново.',
+    alStale: 'Это действие уже неактуально.',
+    handoffOk: 'Нажми кнопку ниже: магазин откроется с этой корзиной, а вход выполнится автоматически. Ссылка одноразовая и действует 15 минут.',
+    handoffNo: 'Открой магазин и выбери эти товары.',
+    dlgBadCart: '⚠️ В корзине есть позиция, которой уже нет в каталоге. Сбрось корзину и собери её заново.',
+    dlgUid: (sum, recent) => '💳 <b>Оплата в боте</b>\n\nК оплате: <b>' + sum + '</b>\n\nНапиши игровой UID: только цифры, от 6 до 12 знаков. Пароль от игры не нужен.' + (recent ? '\nИли выбери один из прошлых:' : ''),
+    dlgPay: uid => 'UID игрока: <code>' + uid + '</code>\n\nВыбери способ оплаты:',
+    dlgPromo: pay => 'Способ оплаты: <b>' + pay + '</b>\n\nЕсть промокод? Напиши его сообщением или нажми «Пропустить».',
+    dlgConfirm: (lines, uid, pay, promo, total) => '🧾 <b>Проверь заказ</b>\n\n' + lines + '\n\nUID игрока: <code>' + uid + '</code>\nОплата: ' + pay + promo + '\n\nИтого: <b>' + total + '</b>',
+    promoLine: (code, d) => '\nПромокод ' + code + ': −' + d,
+    uidBad: 'UID — только цифры, от 6 до 12 знаков. Напиши ещё раз.',
+    promoBad: 'Такого промокода нет или он не действует. Напиши другой или нажми «Пропустить».',
+    useButtons: 'Выбери вариант кнопкой выше или нажми «Отмена».',
+    createFail: 'Не получилось оформить заказ: проверь корзину.',
+    tooMany: 'Слишком много заказов за последний час. Попробуй позже.',
+    created: (no, items, uid, pay, promo, total) => '✅ <b>Заказ создан</b>\n\n№ <code>' + no + '</code>\n' + items + '\n\nUID игрока: <code>' + uid + '</code>\nОплата: ' + pay + promo + '\nИтого: <b>' + total + '</b>\n\nСтатус будет приходить сюда. Заказ виден в «📦 Мои заказы» и на сайте в профиле.',
+    createdToast: 'Заказ создан',
+    ordersNoDb: '📦 <b>Мои заказы</b>\n\nПросмотр заказов пока недоступен.',
+    ordersNone: '📦 <b>Мои заказы</b>\n\nЗаказов пока нет. Оформи первый на сайте.',
+    ordersHead: n => '📦 <b>Мои заказы</b> (последние ' + n + ')\n\n',
+    cu: {
+      new: n => '✅ Заказ ' + n + ' принят. Статус можно смотреть здесь: /menu → «Мои заказы».',
+      work: n => '🔧 Заказ ' + n + ' взят в работу.',
+      done: n => '✅ Заказ ' + n + ' выполнен. Спасибо за покупку!',
+      cancel: n => '❌ Заказ ' + n + ' отменён. Если это ошибка, напиши в поддержку.'
+    },
+    loginStale: 'Ссылка устарела. Вернись на сайт и нажми «Войти через Telegram» ещё раз.',
+    loginOk: 'Готово! Вернись на сайт: вход выполнен.',
+    linkStale: 'Ссылка устарела. Вернись на сайт и нажми «Привязать Telegram» ещё раз.',
+    linkNoDb: 'Сервер сейчас не может сохранить привязку. Попробуй позже.',
+    linkAlready: 'К этому аккаунту уже привязан Telegram.',
+    linkOk: 'Готово! Telegram привязан к аккаунту на сайте. Статусы заказов будут приходить сюда: /menu → «Мои заказы».',
+    linkTaken: 'Этот Telegram уже привязан к другому аккаунту на сайте.',
+    myId: 'Твой Telegram ID: ',
+    unknown: 'Не понял команду. Вот меню:',
+    langPrompt: '🌐 Выбери язык / Choose your language',
+    langSet: 'Язык: русский 🇷🇺',
+    cmdMenu: 'Главное меню'
+  },
+  en: {
+    menu: 'Hi! This is the NLS shop bot 👋\n\nUC and passes for PUBG Mobile. Choose what you need:',
+    how: '📖 <b>How to order</b>\n\n' +
+      '1. Open the shop with the “Open shop website” button.\n' +
+      '2. Pick UC or passes; you can change the quantity.\n' +
+      '3. Sign in with Telegram or create an account.\n' +
+      '4. Enter your in-game UID (no game password needed) and choose a payment method.\n' +
+      '5. Tap “Place order” and save your order number.\n\n' +
+      'Note: the website is in Russian. You can also order right here in the bot: add items in “🛍 Products” and tap “💳 Pay here”.',
+    faq: '❓ <b>FAQ</b>\n\n' +
+      '<b>Do you need my game password?</b>\nNo, only your in-game UID.\n\n' +
+      '<b>Where can I find my UID?</b>\nIn PUBG Mobile it is shown in your player profile, next to your nickname.\n\n' +
+      '<b>How do I sign in to the website?</b>\nTap “Sign in with Telegram” on the site, then press Start in this bot.',
+    btnSite: '🛒 Open shop website', btnSiteShort: '🌐 Open website',
+    btnShop: '🛍 Products', btnCart: '🧺 Cart', btnMy: '📦 My orders', btnHow: '📖 How to order', btnFaq: '❓ FAQ',
+    btnChannel: '📢 Channel', btnSupport: '💬 Support', btnLang: '🌐 Язык / Language',
+    btnBackMenu: '← Back to menu', btnMenu: '🏠 Menu', btnSections: '← Sections', btnToCart: '← Back to cart',
+    btnReset: '🗑 Clear cart', btnPayHere: '💳 Pay here', btnPayWebShort: '🌐 On website', btnPayWeb: '🌐 Pay on website',
+    btnOpenWithCart: '🌐 Open shop with cart', btnCancel: '❌ Cancel', btnSkip: 'Skip',
+    btnOtherUid: '✏️ Different UID', btnCreate: '✅ Place order', btnEdit: '✏️ Edit details',
+    cartWord: 'Cart',
+    shopTitle: '🛍 <b>Products</b>\n\nChoose a section:',
+    sectionText: k => '<b>' + k + '</b>\n\nTap a product to add it to your cart. Each tap adds one more.',
+    cartEmpty: '🧺 <b>Cart</b>\n\nIt is empty for now. Open “🛍 Products” and tap the items you need.',
+    cartHead: '🧺 <b>Cart</b>\n\n',
+    total: 'Total',
+    cartHow: db => '\n\nHow to check out? On the website your cart opens automatically and you are signed in with this Telegram.' + (db ? ' Or place the order right here in the bot.' : ''),
+    alCartEmpty: 'Cart is empty', alCartCleared: 'Cart cleared',
+    alItemGone: 'Item not found. Open the section again.',
+    alMaxItems: n => 'Your cart already has ' + n + ' different items. Place the order or clear the cart.',
+    alMaxQty: n => 'Maximum ' + n + ' per item.',
+    added: (l, q, sum) => '✅ ' + l + ' × ' + q + '. In cart: ' + sum,
+    alNoPayHere: 'Ordering in the bot is unavailable right now. Please use the website.',
+    alDlgExpired: 'This checkout has expired. Open “🧺 Cart” and start again.',
+    alStale: 'This action is no longer valid.',
+    handoffOk: 'Tap the button below: the shop opens with this cart and you are signed in automatically. The link works once and is valid for 15 minutes.',
+    handoffNo: 'Open the shop and pick these items.',
+    dlgBadCart: '⚠️ Your cart contains an item that is no longer in the catalog. Clear the cart and build it again.',
+    dlgUid: (sum, recent) => '💳 <b>Pay in the bot</b>\n\nAmount due: <b>' + sum + '</b>\n\nSend your in-game UID: digits only, 6 to 12 characters. No game password needed.' + (recent ? '\nOr pick a previous one:' : ''),
+    dlgPay: uid => 'Player UID: <code>' + uid + '</code>\n\nChoose a payment method:',
+    dlgPromo: pay => 'Payment method: <b>' + pay + '</b>\n\nHave a promo code? Send it as a message or tap “Skip”.',
+    dlgConfirm: (lines, uid, pay, promo, total) => '🧾 <b>Check your order</b>\n\n' + lines + '\n\nPlayer UID: <code>' + uid + '</code>\nPayment: ' + pay + promo + '\n\nTotal: <b>' + total + '</b>',
+    promoLine: (code, d) => '\nPromo code ' + code + ': −' + d,
+    uidBad: 'UID must be digits only, 6 to 12 characters. Please send it again.',
+    promoBad: 'This promo code does not exist or is not valid. Send another one or tap “Skip”.',
+    useButtons: 'Please choose an option with the buttons above or tap “Cancel”.',
+    createFail: 'Could not place the order: please check your cart.',
+    tooMany: 'Too many orders in the last hour. Please try again later.',
+    created: (no, items, uid, pay, promo, total) => '✅ <b>Order placed</b>\n\nNo. <code>' + no + '</code>\n' + items + '\n\nPlayer UID: <code>' + uid + '</code>\nPayment: ' + pay + promo + '\nTotal: <b>' + total + '</b>\n\nStatus updates will arrive here. The order is also visible in “📦 My orders” and in your profile on the website.',
+    createdToast: 'Order placed',
+    ordersNoDb: '📦 <b>My orders</b>\n\nViewing orders is not available yet.',
+    ordersNone: '📦 <b>My orders</b>\n\nNo orders yet. Place your first one on the website.',
+    ordersHead: n => '📦 <b>My orders</b> (last ' + n + ')\n\n',
+    cu: {
+      new: n => '✅ Order ' + n + ' received. You can track its status here: /menu → “My orders”.',
+      work: n => '🔧 Order ' + n + ' is in progress.',
+      done: n => '✅ Order ' + n + ' is completed. Thank you for your purchase!',
+      cancel: n => '❌ Order ' + n + ' was cancelled. If this is a mistake, contact support.'
+    },
+    loginStale: 'This link has expired. Go back to the website and tap “Sign in with Telegram” again.',
+    loginOk: 'Done! Go back to the website: you are signed in.',
+    linkStale: 'This link has expired. Go back to the website and tap “Link Telegram” again.',
+    linkNoDb: 'The server cannot save the link right now. Please try again later.',
+    linkAlready: 'A Telegram account is already linked to this account.',
+    linkOk: 'Done! Telegram is linked to your website account. Order statuses will arrive here: /menu → “My orders”.',
+    linkTaken: 'This Telegram is already linked to another account on the website.',
+    myId: 'Your Telegram ID: ',
+    unknown: 'I did not get that. Here is the menu:',
+    langPrompt: '🌐 Выбери язык / Choose your language',
+    langSet: 'Language: English 🇬🇧',
+    cmdMenu: 'Main menu'
+  }
+};
+function tr(lang, key, ...a) {
+  const d = I18N[lang] && I18N[lang][key] !== undefined ? I18N[lang] : I18N.ru;
+  const v = d[key];
+  return typeof v === 'function' ? v(...a) : v;
+}
+const T = (tgId, key, ...a) => tr(L(tgId), key, ...a);
+
+/* ===== Меню бота: тексты — в I18N выше, ссылки и разделы — здесь ===== */
 const httpsUrl = v => (/^https:\/\/\S+$/.test(String(v || '')) ? String(v) : '');
 const SHOP_URL = httpsUrl(process.env.SHOP_URL) || 'https://nlsshop.vercel.app';
 const CHANNEL_URL = httpsUrl(process.env.CHANNEL_URL) || 'https://t.me/PUBGM_NAMELESS';
 const SUPPORT_URL = httpsUrl(process.env.SUPPORT_URL);
-
-const TEXTS = {
-  menu: 'Привет! Это бот магазина NLS 👋\n\nUC и пропуски для PUBG Mobile. Выбери, что нужно:',
-  how: '📖 <b>Как заказать</b>\n\n' +
-    '1. Открой магазин по кнопке «Открыть сайт магазина».\n' +
-    '2. Выбери UC или пропуски, количество можно менять.\n' +
-    '3. Войди через Telegram или создай аккаунт.\n' +
-    '4. Введи игровой UID (пароль от игры не нужен) и выбери способ оплаты.\n' +
-    '5. Нажми «Оформить заказ» и сохрани номер заказа.',
-  faq: '❓ <b>Частые вопросы</b>\n\n' +
-    '<b>Нужен ли пароль от игры?</b>\nНет, нужен только игровой UID.\n\n' +
-    '<b>Где взять UID?</b>\nВ PUBG Mobile он указан в профиле игрока, рядом с ником.\n\n' +
-    '<b>Как войти на сайт?</b>\nНажми «Войти через Telegram» на сайте, затем Start у этого бота.'
-};
 
 /* Разделы товаров в боте: k — значение c из catalog.js, i — значок кнопки */
 const SECTIONS = [
@@ -531,27 +702,25 @@ const SECTIONS = [
   { k: 'Prize Pass', i: '🏅' }, { k: 'Prime', i: '⭐' }, { k: 'Bentley', i: '🚗' }
 ];
 /* Выбор способа оплаты: две кнопки рядом (подписи короткие, чтобы Telegram их не обрезал). Показываем везде, где в корзине уже что-то есть. */
-function payRow() {
-  if (!pool) return [{ text: '🌐 Оплатить на сайте', callback_data: 'pw' }];
-  return [{ text: '💳 Оплатить тут', callback_data: 'pt' }, { text: '🌐 На сайте', callback_data: 'pw' }];
+function payRow(tgId) {
+  if (!pool) return [{ text: T(tgId, 'btnPayWeb'), callback_data: 'pw' }];
+  return [{ text: T(tgId, 'btnPayHere'), callback_data: 'pt' }, { text: T(tgId, 'btnPayWebShort'), callback_data: 'pw' }];
 }
 function shopKeyboard(tgId) {
   const rows = [];
   for (let i = 0; i < SECTIONS.length; i += 2)
     rows.push(SECTIONS.slice(i, i + 2).map((s, j) => ({ text: s.i + ' ' + s.k, callback_data: 'sec:' + (i + j) })));
   const info = cartInfo(tgId);
-  rows.push([{ text: cartButtonText(info), callback_data: 'cart' }]);
-  if (info.n) rows.push(payRow());
-  else rows.push([{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }]);
-  rows.push([{ text: '← Назад в меню', callback_data: 'menu' }]);
+  rows.push([{ text: cartButtonText(info, L(tgId)), callback_data: 'cart' }]);
+  if (info.n) rows.push(payRow(tgId));
+  else rows.push([{ text: T(tgId, 'btnSite'), url: SHOP_URL }]);
+  rows.push([{ text: T(tgId, 'btnBackMenu'), callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
-function sectionText(sec) {
-  return sec.i + ' <b>' + esc(sec.k) + '</b>\n\nНажми на товар, чтобы добавить его в корзину. Каждое нажатие добавляет ещё одну штуку.';
-}
+const sectionText = (sec, tgId) => sec.i + ' ' + T(tgId, 'sectionText', esc(sec.k));
 
 /* ===== Корзина в боте: хранится в памяти сервера сутки (после перезапуска сервера очищается).
-   Заказ оформляется на сайте: там вводятся UID и способ оплаты. ===== */
+   Заказ оформляется на сайте или прямо в боте. ===== */
 const CART_TTL = 24 * 3600e3, CART_MAX_ITEMS = 40, CART_MAX_QTY = 99;
 const carts = new Map();   // Telegram id -> { items: Map(название -> количество), exp }
 function getCart(tgId, create) {
@@ -573,29 +742,29 @@ function cartInfo(tgId) {
   return { n, sum, uc, lines };
 }
 function cartText(tgId) {
-  const { n, sum, uc, lines } = cartInfo(tgId);
-  if (!n) return '🧺 <b>Корзина</b>\n\nПока пусто. Открой «🛍 Товары» и нажимай на нужные позиции.';
-  return '🧺 <b>Корзина</b>\n\n' +
-    lines.map(x => '• ' + esc(x.it.l) + ' × ' + x.q + ' — <b>' + money(x.it.p * x.q) + '</b>').join('\n') +
-    '\n\nИтого: <b>' + money(sum) + '</b>' + (uc ? ' · ' + uc.toLocaleString('ru-RU') + ' UC' : '') +
-    '\n\nКак оформить? На сайте корзина откроется сама, вход выполнится через этот Telegram.' + (pool ? ' Или оформи заказ прямо здесь, в боте.' : '');
+  const lg = L(tgId), { n, sum, uc, lines } = cartInfo(tgId);
+  if (!n) return T(tgId, 'cartEmpty');
+  return T(tgId, 'cartHead') +
+    lines.map(x => '• ' + esc(nm(x.it.l, lg)) + ' × ' + x.q + ' — <b>' + mny(x.it.p * x.q, lg) + '</b>').join('\n') +
+    '\n\n' + T(tgId, 'total') + ': <b>' + mny(sum, lg) + '</b>' + (uc ? ' · ' + uc.toLocaleString(lg === 'en' ? 'en-US' : 'ru-RU') + ' UC' : '') +
+    T(tgId, 'cartHow', !!pool);
 }
 function cartKeyboard(tgId) {
-  if (!cartInfo(tgId).n) return { inline_keyboard: [[{ text: '🛍 Товары', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]] };
-  const rows = [payRow()];
-  rows.push([{ text: '🗑 Сбросить корзину', callback_data: 'rst' }], [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
+  if (!cartInfo(tgId).n) return { inline_keyboard: [[{ text: T(tgId, 'btnShop'), callback_data: 'shop' }, { text: T(tgId, 'btnMenu'), callback_data: 'menu' }]] };
+  const rows = [payRow(tgId)];
+  rows.push([{ text: T(tgId, 'btnReset'), callback_data: 'rst' }], [{ text: T(tgId, 'btnSections'), callback_data: 'shop' }, { text: T(tgId, 'btnMenu'), callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
-const cartButtonText = info => '🧺 Корзина' + (info.n ? ' (' + info.n + ' · ' + money(info.sum) + ')' : '');
+const cartButtonText = (info, lang) => '🧺 ' + tr(lang, 'cartWord') + (info.n ? ' (' + info.n + ' · ' + mny(info.sum, lang) + ')' : '');
 
 function sectionKeyboard(secIdx, tgId) {
-  const sec = SECTIONS[secIdx], c = getCart(tgId, false);
+  const sec = SECTIONS[secIdx], c = getCart(tgId, false), lg = L(tgId);
   const items = CATALOG.items.map((x, i) => ({ x, i })).filter(o => o.x.c === sec.k).sort((a, b) => a.x.p - b.x.p);
   const rows = [];
   // Telegram обрезает длинный текст кнопки многоточием, а в ряду из двух кнопок помещается ~17 знаков (с префиксом «99× »).
   // Короткие подписи ставим по две в ряд, остальные по одной на всю ширину; «300 + 25 UC» пишем как «300+25 UC».
   const btns = items.map(o => {
-    const q = c && c.items.get(o.x.l), base = o.x.l.replace(/ \+ /g, '+') + ' · ' + money(o.x.p);
+    const q = c && c.items.get(o.x.l), base = nm(o.x.l, lg).replace(/ \+ /g, '+') + ' · ' + mny(o.x.p, lg);
     return { text: (q ? q + '× ' : '') + base, callback_data: 'a:' + o.i, n: base.length };
   });
   const SHORT = 13;   // длина без префикса «99× » (4 знака): пару решаем по ней, чтобы раскладка не прыгала при добавлении
@@ -604,10 +773,10 @@ function sectionKeyboard(secIdx, tgId) {
     else { rows.push([{ text: btns[i].text, callback_data: btns[i].callback_data }]); i++; }
   }
   const info = cartInfo(tgId);
-  rows.push([{ text: cartButtonText(info), callback_data: 'cart' }]);
-  if (info.n) rows.push(payRow(), [{ text: '🗑 Сбросить корзину', callback_data: 'rs:' + secIdx }]);
-  else rows.push([{ text: '🌐 Открыть сайт', url: SHOP_URL }]);
-  rows.push([{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
+  rows.push([{ text: cartButtonText(info, lg), callback_data: 'cart' }]);
+  if (info.n) rows.push(payRow(tgId), [{ text: T(tgId, 'btnReset'), callback_data: 'rs:' + secIdx }]);
+  else rows.push([{ text: T(tgId, 'btnSiteShort'), url: SHOP_URL }]);
+  rows.push([{ text: T(tgId, 'btnSections'), callback_data: 'shop' }, { text: T(tgId, 'btnMenu'), callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
 
@@ -655,34 +824,33 @@ async function recentUids(tgId) {
   for (const r of rows) if (!out.includes(r.player_uid)) out.push(r.player_uid);
   return out.slice(0, 3);
 }
-const dlgCancelRow = [{ text: '❌ Отмена', callback_data: 'dx' }];
+const dlgCancelRow = tgId => [{ text: T(tgId, 'btnCancel'), callback_data: 'dx' }];
 function dlgView(tgId, d) {
+  const lg = L(tgId);
   let chk = dlgCheck(tgId, d);
   if (chk.error === 'promo invalid') { d.promo = ''; chk = dlgCheck(tgId, d); }   // промокод успел закончиться
   if (chk.error)
-    return { text: '⚠️ В корзине есть позиция, которой уже нет в каталоге. Сбрось корзину и собери её заново.', kb: { inline_keyboard: [dlgCancelRow] } };
+    return { text: T(tgId, 'dlgBadCart'), kb: { inline_keyboard: [dlgCancelRow(tgId)] } };
   const sum = cartInfo(tgId).sum;
   if (d.step === 'uid') {
     const rows = d.recent.map((u, i) => [{ text: 'UID ' + u, callback_data: 'u:' + i }]);
-    rows.push(dlgCancelRow);
-    return { text: '💳 <b>Оплата в боте</b>\n\nК оплате: <b>' + money(sum) + '</b>\n\nНапиши игровой UID: только цифры, от 6 до 12 знаков. Пароль от игры не нужен.' + (d.recent.length ? '\nИли выбери один из прошлых:' : ''), kb: { inline_keyboard: rows } };
+    rows.push(dlgCancelRow(tgId));
+    return { text: T(tgId, 'dlgUid', mny(sum, lg), d.recent.length > 0), kb: { inline_keyboard: rows } };
   }
   if (d.step === 'pay') {
     const rows = [];
     for (let i = 0; i < CATALOG.pay.length; i += 2)
-      rows.push(CATALOG.pay.slice(i, i + 2).map((x, j) => ({ text: x, callback_data: 'pm:' + (i + j) })));
-    rows.push([{ text: '✏️ Другой UID', callback_data: 'db' }], dlgCancelRow);
-    return { text: 'UID игрока: <code>' + esc(d.uid) + '</code>\n\nВыбери способ оплаты:', kb: { inline_keyboard: rows } };
+      rows.push(CATALOG.pay.slice(i, i + 2).map((x, j) => ({ text: payName(x, lg), callback_data: 'pm:' + (i + j) })));
+    rows.push([{ text: T(tgId, 'btnOtherUid'), callback_data: 'db' }], dlgCancelRow(tgId));
+    return { text: T(tgId, 'dlgPay', esc(d.uid)), kb: { inline_keyboard: rows } };
   }
   if (d.step === 'promo')
-    return { text: 'Способ оплаты: <b>' + esc(d.pay) + '</b>\n\nЕсть промокод? Напиши его сообщением или нажми «Пропустить».', kb: { inline_keyboard: [[{ text: 'Пропустить', callback_data: 'pr0' }], dlgCancelRow] } };
+    return { text: T(tgId, 'dlgPromo', esc(payName(d.pay, lg))), kb: { inline_keyboard: [[{ text: T(tgId, 'btnSkip'), callback_data: 'pr0' }], dlgCancelRow(tgId)] } };
   const o = chk.order;
   return {
-    text: '🧾 <b>Проверь заказ</b>\n\n' + o.items.map(x => '• ' + esc(x.l) + ' × ' + x.q + ' — ' + money(x.p * x.q)).join('\n') +
-      '\n\nUID игрока: <code>' + esc(d.uid) + '</code>\nОплата: ' + esc(o.pay) +
-      (o.promo ? '\nПромокод ' + esc(o.promo) + ': −' + money(o.discount) : '') +
-      '\n\nИтого: <b>' + money(o.total) + '</b>',
-    kb: { inline_keyboard: [[{ text: '✅ Создать заказ', callback_data: 'ok' }], [{ text: '✏️ Изменить данные', callback_data: 'db' }, dlgCancelRow[0]]] }
+    text: T(tgId, 'dlgConfirm', o.items.map(x => '• ' + esc(nm(x.l, lg)) + ' × ' + x.q + ' — ' + mny(x.p * x.q, lg)).join('\n'),
+      esc(d.uid), esc(payName(o.pay, lg)), o.promo ? T(tgId, 'promoLine', esc(o.promo), mny(o.discount, lg)) : '', mny(o.total, lg)),
+    kb: { inline_keyboard: [[{ text: T(tgId, 'btnCreate'), callback_data: 'ok' }], [{ text: T(tgId, 'btnEdit'), callback_data: 'db' }, dlgCancelRow(tgId)[0]]] }
   };
 }
 // editId: заменить то сообщение, по которому нажали кнопку; иначе новое сообщение (у прошлого шага кнопки убираем)
@@ -700,57 +868,75 @@ async function dlgText(m, d, text) {
   const chat = m.chat.id, uid = m.from.id;
   if (d.step === 'uid') {
     const v = text.replace(/\s/g, '');
-    if (!/^\d{6,12}$/.test(v)) return tg('sendMessage', { chat_id: chat, text: 'UID — только цифры, от 6 до 12 знаков. Напиши ещё раз.' });
+    if (!/^\d{6,12}$/.test(v)) return tg('sendMessage', { chat_id: chat, text: T(uid, 'uidBad') });
     d.uid = v; d.step = 'pay';
     return dlgShow(chat, uid);
   }
   if (d.step === 'promo') {
     const code = text.trim().toUpperCase();
     if (!/^[A-Z0-9_-]{1,24}$/.test(code) || dlgCheck(uid, d, code).error)
-      return tg('sendMessage', { chat_id: chat, text: 'Такого промокода нет или он не действует. Напиши другой или нажми «Пропустить».' });
+      return tg('sendMessage', { chat_id: chat, text: T(uid, 'promoBad') });
     d.promo = code; d.step = 'confirm';
     return dlgShow(chat, uid);
   }
-  return tg('sendMessage', { chat_id: chat, text: 'Выбери вариант кнопкой выше или нажми «Отмена».' });
+  return tg('sendMessage', { chat_id: chat, text: T(uid, 'useButtons') });
 }
 async function dlgCreate(msg, from, d) {
+  const lg = L(from.id);
   const chk = dlgCheck(from.id, d);
-  if (chk.error) { await dlgShow(msg.chat.id, from.id, msg.message_id); return { text: 'Не получилось оформить заказ: проверь корзину.', show_alert: true }; }
+  if (chk.error) { await dlgShow(msg.chat.id, from.id, msg.message_id); return { text: T(from.id, 'createFail'), show_alert: true }; }
   if (d.busy) return {};
   d.busy = true;
   try {
     const user = await upsertUser({ id: from.id, username: from.username || '', first_name: from.first_name || '' });
     const recent = await dbq('SELECT COUNT(*) AS n FROM orders WHERE user_id = $1 AND created_at > $2', [user.id, tsFmt(Date.now() - 3600e3)]);
-    if (Number(recent[0].n) >= 10) return { text: 'Слишком много заказов за последний час. Попробуй позже.', show_alert: true };
+    if (Number(recent[0].n) >= 10) return { text: T(from.id, 'tooMany'), show_alert: true };
     const o = await createOrder(user, chk.order);
     carts.delete(String(from.id)); dialogs.delete(String(from.id));
     console.log('Заказ ' + o.no + ' создан в боте, покупатель ' + from.id);
     await tg('editMessageText', {
       chat_id: msg.chat.id, message_id: msg.message_id, parse_mode: 'HTML',
-      text: '✅ <b>Заказ создан</b>\n\n№ <code>' + o.no + '</code>\n' + o.it.map(x => '• ' + esc(x.l) + ' × ' + x.q).join('\n') +
-        '\n\nUID игрока: <code>' + esc(o.id) + '</code>\nОплата: ' + esc(o.pay) + (o.promo ? '\nПромокод ' + esc(o.promo) + ': −' + money(o.disc) : '') +
-        '\nИтого: <b>' + money(o.total) + '</b>\n\nСтатус будет приходить сюда. Заказ виден в «📦 Мои заказы» и на сайте в профиле.',
-      reply_markup: { inline_keyboard: [[{ text: '📦 Мои заказы', callback_data: 'my' }], [{ text: '🏠 Меню', callback_data: 'menu' }]] }
+      text: T(from.id, 'created', o.no, o.it.map(x => '• ' + esc(nm(x.l, lg)) + ' × ' + x.q).join('\n'), esc(o.id), esc(payName(o.pay, lg)),
+        o.promo ? T(from.id, 'promoLine', esc(o.promo), mny(o.disc, lg)) : '', mny(o.total, lg)),
+      reply_markup: { inline_keyboard: [[{ text: T(from.id, 'btnMy'), callback_data: 'my' }], [{ text: T(from.id, 'btnMenu'), callback_data: 'menu' }]] }
     }).catch(() => {});
     if (!ADMINS.length) console.error('ADMIN_IDS не задан: владелец не получит уведомление о заказе ' + o.no);
     await notifyAdmins(o);
-    return { text: 'Заказ создан' };
+    return { text: T(from.id, 'createdToast') };
   } finally { d.busy = false; }
 }
 
-function menuKeyboard() {
-  const rows = [[{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '🛍 Товары', callback_data: 'shop' }, { text: '🧺 Корзина', callback_data: 'cart' }]];
-  if (pool) rows.push([{ text: '📦 Мои заказы', callback_data: 'my' }]);
-  rows.push([{ text: '📖 Как заказать', callback_data: 'how' }, { text: '❓ Вопросы', callback_data: 'faq' }]);
-  const last = [{ text: '📢 Канал', url: CHANNEL_URL }];
-  if (SUPPORT_URL) last.push({ text: '💬 Поддержка', url: SUPPORT_URL });
-  rows.push(last);
+function menuKeyboard(tgId) {
+  const rows = [[{ text: T(tgId, 'btnSite'), url: SHOP_URL }], [{ text: T(tgId, 'btnShop'), callback_data: 'shop' }, { text: T(tgId, 'btnCart'), callback_data: 'cart' }]];
+  if (pool) rows.push([{ text: T(tgId, 'btnMy'), callback_data: 'my' }]);
+  rows.push([{ text: T(tgId, 'btnHow'), callback_data: 'how' }, { text: T(tgId, 'btnFaq'), callback_data: 'faq' }]);
+  const last = [{ text: T(tgId, 'btnChannel'), url: CHANNEL_URL }];
+  if (SUPPORT_URL) last.push({ text: T(tgId, 'btnSupport'), url: SUPPORT_URL });
+  rows.push(last, [{ text: T(tgId, 'btnLang'), callback_data: 'lang' }]);
   return { inline_keyboard: rows };
 }
-const backKeyboard = { inline_keyboard: [[{ text: '← Назад в меню', callback_data: 'menu' }]] };
+const backKeyboard = tgId => ({ inline_keyboard: [[{ text: T(tgId, 'btnBackMenu'), callback_data: 'menu' }]] });
+// выбор языка: подписи кнопок одинаковы на обоих языках; withBack — кнопка «назад» (если выбор открыли из меню)
+function langKeyboard(tgId, withBack) {
+  const rows = [[{ text: '🇷🇺 Русский', callback_data: 'lg:ru' }, { text: '🇬🇧 English', callback_data: 'lg:en' }]];
+  if (withBack) rows.push([{ text: T(tgId, 'btnBackMenu'), callback_data: 'menu' }]);
+  return { inline_keyboard: rows };
+}
 
-function showMenu(chatId) {
-  return tg('sendMessage', { chat_id: chatId, text: TEXTS.menu, reply_markup: menuKeyboard() });
+function showMenu(chatId, tgId) {
+  return tg('sendMessage', { chat_id: chatId, text: T(tgId, 'menu'), reply_markup: menuKeyboard(tgId) });
+}
+function showLangPicker(chatId) {
+  return tg('sendMessage', { chat_id: chatId, text: I18N.ru.langPrompt, reply_markup: langKeyboard(0, false) });
+}
+
+async function myOrdersText(tgId) {
+  const lg = L(tgId);
+  if (!pool) return T(tgId, 'ordersNoDb');
+  const rows = await dbq(ORDER_SELECT + ' WHERE o.tg_id = $1 ORDER BY o.created_at DESC LIMIT 10', [String(tgId)]);
+  if (!rows.length) return T(tgId, 'ordersNone');
+  const lines = rows.map(mapOrder).map(o => '• <code>' + o.no + '</code>\n   ' + fmtDate(o.ts, true, lg) + ' · ' + mny(o.total, lg) + ' · ' + ICON[o.status] + ' ' + esc(stName(o.status, lg)));
+  return T(tgId, 'ordersHead', rows.length) + lines.join('\n');
 }
 
 // Кнопки меню: меняем текст того же сообщения
@@ -759,45 +945,52 @@ async function menuAction(cq, key) {
   if (!msg || !msg.chat || msg.chat.type !== 'private') return;
   const base = { chat_id: msg.chat.id, message_id: msg.message_id };
   const uid = cq.from.id;
+  const lg = L(uid);
   if (key === 'menu') {
-    await tg('editMessageText', { ...base, text: TEXTS.menu, reply_markup: menuKeyboard() });
+    await tg('editMessageText', { ...base, text: T(uid, 'menu'), reply_markup: menuKeyboard(uid) });
+  } else if (key === 'lang') {
+    await tg('editMessageText', { ...base, text: I18N.ru.langPrompt, reply_markup: langKeyboard(uid, true) });
+  } else if (/^lg:(?:ru|en)$/.test(key)) {
+    await setLang(uid, key.slice(3));
+    await tg('editMessageText', { ...base, text: T(uid, 'menu'), reply_markup: menuKeyboard(uid) });
+    return { text: T(uid, 'langSet') };
   } else if (key === 'how' || key === 'faq') {
-    await tg('editMessageText', { ...base, text: TEXTS[key], parse_mode: 'HTML', reply_markup: backKeyboard });
+    await tg('editMessageText', { ...base, text: T(uid, key), parse_mode: 'HTML', reply_markup: backKeyboard(uid) });
   } else if (key === 'shop') {
-    await tg('editMessageText', { ...base, text: '🛍 <b>Товары</b>\n\nВыбери раздел:', parse_mode: 'HTML', reply_markup: shopKeyboard(uid) });
+    await tg('editMessageText', { ...base, text: T(uid, 'shopTitle'), parse_mode: 'HTML', reply_markup: shopKeyboard(uid) });
   } else if (/^sec:\d+$/.test(key) && SECTIONS[+key.slice(4)]) {
     const si = +key.slice(4);
-    await tg('editMessageText', { ...base, text: sectionText(SECTIONS[si]), parse_mode: 'HTML', reply_markup: sectionKeyboard(si, uid) });
+    await tg('editMessageText', { ...base, text: sectionText(SECTIONS[si], uid), parse_mode: 'HTML', reply_markup: sectionKeyboard(si, uid) });
   } else if (/^a:\d+$/.test(key)) {   // товар -> в корзину
     const item = CATALOG.items[+key.slice(2)];
-    if (!item) return { text: 'Товар не найден. Открой раздел заново.', show_alert: true };
+    if (!item) return { text: T(uid, 'alItemGone'), show_alert: true };
     const c = getCart(uid, true);
     const have = c.items.get(item.l) || 0;
-    if (!have && c.items.size >= CART_MAX_ITEMS) return { text: 'В корзине уже ' + CART_MAX_ITEMS + ' разных позиций. Оформи заказ или сбрось корзину.', show_alert: true };
-    if (have >= CART_MAX_QTY) return { text: 'Максимум ' + CART_MAX_QTY + ' шт. одной позиции.', show_alert: true };
+    if (!have && c.items.size >= CART_MAX_ITEMS) return { text: T(uid, 'alMaxItems', CART_MAX_ITEMS), show_alert: true };
+    if (have >= CART_MAX_QTY) return { text: T(uid, 'alMaxQty', CART_MAX_QTY), show_alert: true };
     c.items.set(item.l, have + 1);
     const si = SECTIONS.findIndex(x => x.k === item.c);
     if (si >= 0) await tg('editMessageReplyMarkup', { ...base, reply_markup: sectionKeyboard(si, uid) }).catch(() => {});
-    return { text: '✅ ' + item.l + ' × ' + (have + 1) + '. В корзине: ' + money(cartInfo(uid).sum) };
+    return { text: T(uid, 'added', nm(item.l, lg), have + 1, mny(cartInfo(uid).sum, lg)) };
   } else if (key === 'cart') {
     await tg('editMessageText', { ...base, text: cartText(uid), parse_mode: 'HTML', reply_markup: cartKeyboard(uid) });
   } else if (key === 'pw') {   // оплатить на сайте: корзина едет на сайт под этим же Telegram
     const info = cartInfo(uid);
-    if (!info.n) return { text: 'Корзина пуста', show_alert: true };
+    if (!info.n) return { text: T(uid, 'alCartEmpty'), show_alert: true };
     const token = pool ? makeHandoff(cq.from, info.lines) : '';
     const link = token ? SHOP_URL + '#bot=' + token : SHOP_URL;
     await tg('editMessageText', { ...base, parse_mode: 'HTML',
-      text: cartText(uid) + '\n\n' + (token ? 'Нажми кнопку ниже: магазин откроется с этой корзиной, а вход выполнится автоматически. Ссылка одноразовая и действует 15 минут.' : 'Открой магазин и выбери эти товары.'),
-      reply_markup: { inline_keyboard: [[{ text: '🌐 Открыть магазин с корзиной', url: link }], [{ text: '← К корзине', callback_data: 'cart' }, { text: '🏠 Меню', callback_data: 'menu' }]] } });
+      text: cartText(uid) + '\n\n' + T(uid, token ? 'handoffOk' : 'handoffNo'),
+      reply_markup: { inline_keyboard: [[{ text: T(uid, 'btnOpenWithCart'), url: link }], [{ text: T(uid, 'btnToCart'), callback_data: 'cart' }, { text: T(uid, 'btnMenu'), callback_data: 'menu' }]] } });
   } else if (key === 'pt') {   // оплатить тут: бот спрашивает данные и создаёт заказ
-    if (!pool) return { text: 'Оформление в боте сейчас недоступно. Используй сайт.', show_alert: true };
-    if (!cartInfo(uid).n) return { text: 'Корзина пуста', show_alert: true };
+    if (!pool) return { text: T(uid, 'alNoPayHere'), show_alert: true };
+    if (!cartInfo(uid).n) return { text: T(uid, 'alCartEmpty'), show_alert: true };
     const d = startDialog(uid);
     d.recent = await recentUids(uid).catch(() => []);
     await dlgShow(msg.chat.id, uid, msg.message_id);
   } else if (/^(?:u:\d|pm:\d+|pr0|db|ok|dx)$/.test(key)) {
     const d = getDialog(uid);
-    if (!d) return { text: 'Оформление закончилось. Открой «🧺 Корзина» и начни заново.', show_alert: true };
+    if (!d) return { text: T(uid, 'alDlgExpired'), show_alert: true };
     if (key === 'dx') {
       dialogs.delete(String(uid));
       await tg('editMessageText', { ...base, text: cartText(uid), parse_mode: 'HTML', reply_markup: cartKeyboard(uid) });
@@ -815,17 +1008,17 @@ async function menuAction(cq, key) {
       await dlgShow(msg.chat.id, uid, msg.message_id);
     } else if (key === 'ok' && d.step === 'confirm') {
       return dlgCreate(msg, cq.from, d);
-    } else return { text: 'Это действие уже неактуально.' };
+    } else return { text: T(uid, 'alStale') };
   } else if (key === 'rst') {   // сброс из окна корзины
     carts.delete(String(uid));
     await tg('editMessageText', { ...base, text: cartText(uid), parse_mode: 'HTML', reply_markup: cartKeyboard(uid) });
-    return { text: 'Корзина очищена' };
+    return { text: T(uid, 'alCartCleared') };
   } else if (/^rs:\d+$/.test(key) && SECTIONS[+key.slice(3)]) {   // сброс из окна раздела
     carts.delete(String(uid));
     await tg('editMessageReplyMarkup', { ...base, reply_markup: sectionKeyboard(+key.slice(3), uid) }).catch(() => {});
-    return { text: 'Корзина очищена' };
+    return { text: T(uid, 'alCartCleared') };
   } else if (key === 'my') {
-    await tg('editMessageText', { ...base, text: await myOrdersText(cq.from.id), parse_mode: 'HTML', reply_markup: backKeyboard });
+    await tg('editMessageText', { ...base, text: await myOrdersText(cq.from.id), parse_mode: 'HTML', reply_markup: backKeyboard(uid) });
   }
 }
 
@@ -833,6 +1026,7 @@ async function handleCallback(cq) {
   let answer = {};
   try {
     const data = String(cq.data || '');
+    await ensureLang(cq.from.id);
     if (data.startsWith('o:')) answer = await adminAction(cq, data);
     else answer = (await menuAction(cq, data)) || {};
   } catch (e) {
@@ -846,31 +1040,31 @@ async function handleCallback(cq) {
 async function handleLogin(m, token) {
   const p = pending.get(token);
   if (!p || p.exp < Date.now() || p.user) {
-    await tg('sendMessage', { chat_id: m.chat.id, text: 'Ссылка устарела. Вернись на сайт и нажми «Войти через Telegram» ещё раз.' });
+    await tg('sendMessage', { chat_id: m.chat.id, text: T(m.from.id, 'loginStale') });
     return;
   }
   p.user = { id: m.from.id, username: m.from.username || '', first_name: m.from.first_name || '' };
-  await tg('sendMessage', { chat_id: m.chat.id, text: 'Готово! Вернись на сайт: вход выполнен.' });
+  await tg('sendMessage', { chat_id: m.chat.id, text: T(m.from.id, 'loginOk') });
 }
 
 // Привязка Telegram к аккаунту по паролю: t.me/<бот>?start=link_<токен>
 async function handleLink(m, token) {
   const p = pending.get(token);
-  const say = text => tg('sendMessage', { chat_id: m.chat.id, text });
-  if (!p || !p.link || p.exp < Date.now() || p.status) return say('Ссылка устарела. Вернись на сайт и нажми «Привязать Telegram» ещё раз.');
-  if (!pool) return say('Сервер сейчас не может сохранить привязку. Попробуй позже.');
+  const say = key => tg('sendMessage', { chat_id: m.chat.id, text: T(m.from.id, key) });
+  if (!p || !p.link || p.exp < Date.now() || p.status) return say('linkStale');
+  if (!pool) return say('linkNoDb');
   const tgId = String(m.from.id), uname = str(m.from.username, 32);
   try {
     const r = await dbq('UPDATE users SET tg_id = $1, username = $2, first_name = $3 WHERE id = $4 AND tg_id IS NULL RETURNING id',
       [tgId, uname, str(m.from.first_name, 64), p.link]);
-    if (!r.length) { p.status = 'taken'; return say('К этому аккаунту уже привязан Telegram.'); }
+    if (!r.length) { p.status = 'taken'; return say('linkAlready'); }
     await dbq('UPDATE orders SET tg_id = $1 WHERE user_id = $2', [tgId, p.link]);   // старые заказы тоже попадут в «Мои заказы» бота
     p.status = 'ok'; p.tg = { id: tgId, username: uname };
-    return say('Готово! Telegram привязан к аккаунту на сайте. Статусы заказов будут приходить сюда: /menu → «Мои заказы».');
+    return say('linkOk');
   } catch (e) {
     if (!isUnique(e)) throw e;
     p.status = 'taken';
-    return say('Этот Telegram уже привязан к другому аккаунту на сайте.');
+    return say('linkTaken');
   }
 }
 
@@ -879,6 +1073,7 @@ async function handleUpdate(u) {
   const m = u.message;
   if (!m || !m.text || !m.from || !m.chat || m.chat.type !== 'private') return;
   const text = m.text.trim();
+  await ensureLang(m.from.id);
 
   // 1. Вход на сайт: /start login_<токен>
   const login = text.match(/^\/start(?:@\w+)?\s+login_([A-Za-z0-9_-]{16,64})$/);
@@ -887,16 +1082,20 @@ async function handleUpdate(u) {
   const link = text.match(/^\/start(?:@\w+)?\s+link_([A-Za-z0-9_-]{16,64})$/);
   if (link) return handleLink(m, link[1]);
 
-  // 2. Обычный /start (без параметра) и /menu: главное меню бота
+  // 2. Обычный /start (без параметра) и /menu: главное меню бота. Если язык ещё не выбран, /start сначала предлагает выбрать.
   if (/^\/(?:start|menu)(?:@\w+)?(?:\s|$)/.test(text)) {
     dialogs.delete(String(m.from.id));
-    await showMenu(m.chat.id);
+    if (/^\/start/.test(text) && !hasLang(m.from.id)) { await showLangPicker(m.chat.id); return; }
+    await showMenu(m.chat.id, m.from.id);
     return;
   }
 
+  // /lang: выбор языка
+  if (/^\/lang(?:@\w+)?$/.test(text)) { await showLangPicker(m.chat.id); return; }
+
   // /id: показывает Telegram id (нужен для ADMIN_IDS)
   if (/^\/id(?:@\w+)?$/.test(text)) {
-    await tg('sendMessage', { chat_id: m.chat.id, parse_mode: 'HTML', text: 'Твой Telegram ID: <code>' + m.from.id + '</code>' });
+    await tg('sendMessage', { chat_id: m.chat.id, parse_mode: 'HTML', text: T(m.from.id, 'myId') + '<code>' + m.from.id + '</code>' });
     return;
   }
 
@@ -912,7 +1111,7 @@ async function handleUpdate(u) {
   const dlg = getDialog(m.from.id);
   if (dlg && !text.startsWith('/')) return dlgText(m, dlg, text);
 
-  await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Вот меню:', reply_markup: menuKeyboard() });
+  await tg('sendMessage', { chat_id: m.chat.id, text: T(m.from.id, 'unknown'), reply_markup: menuKeyboard(m.from.id) });
 }
 
 async function pollUpdates() {
@@ -1289,7 +1488,8 @@ const server = http.createServer((req, res) => {
   botName = me.result.username;
   await initDb();
   if (pool) refreshAllLevels().catch(e => console.error('levels:', e.message));   // один раз при запуске: заполняет уровни у уже существующих пользователей
-  tg('setMyCommands', { commands: [{ command: 'start', description: 'Главное меню' }] }).catch(() => {});
+  for (const [code, d] of [[undefined, I18N.en.cmdMenu], ['ru', I18N.ru.cmdMenu]])
+    tg('setMyCommands', { commands: [{ command: 'start', description: d }, { command: 'lang', description: 'Язык / Language' }], ...(code ? { language_code: code } : {}) }).catch(() => {});
   if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
   setInterval(sweepAuth, 600e3).unref();
   setInterval(() => {
