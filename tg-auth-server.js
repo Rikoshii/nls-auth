@@ -52,6 +52,10 @@ const SESSION_TTL = 30 * 24 * 3600e3;
 
 if (!TOKEN) { console.error('Задай BOT_TOKEN'); process.exit(1); }
 
+// Неожиданная ошибка не должна ронять сервер и вызывать бесконечные перезапуски: пишем в лог и работаем дальше
+process.on('uncaughtException', e => console.error('uncaughtException:', e && e.stack || e));
+process.on('unhandledRejection', e => console.error('unhandledRejection:', e && e.stack || e));
+
 const API = 'https://api.telegram.org/bot' + TOKEN;
 const pending = new Map(); // токен входа -> { exp, user }
 let botName = '';
@@ -135,7 +139,8 @@ async function initDb() {
     pool = p;
     console.log('База данных подключена');
   } catch (e) {
-    console.error('Не удалось подключиться к базе:', e.message, '— заказы на сервере отключены');
+    console.error('Не удалось подключиться к базе:', e.code || '', e.message, '— заказы на сервере отключены');
+    try { await p.end(); } catch (e2) { /* закрыто */ }
   }
 }
 
