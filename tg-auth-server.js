@@ -114,6 +114,18 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS orders_tg ON orders (tg_id, created_at)`
 ];
 
+const TZ_SQL = TZ.replace(/[^A-Za-z0-9_\/+-]/g, '') || 'Europe/Moscow';
+const TXT = col => `to_char(to_timestamp(NEW.${col}::double precision / 1000.0) AT TIME ZONE '${TZ_SQL}', 'DD.MM.YYYY HH24:MI:SS')`;
+const trig = (table, pairs) => [
+  `CREATE OR REPLACE FUNCTION nls_${table}_times() RETURNS trigger AS $$
+   BEGIN
+${pairs.map(([c]) => `     NEW.${c}_txt := ${TXT(c)};`).join('\n')}
+     RETURN NEW;
+   END $$ LANGUAGE plpgsql`,
+  `DROP TRIGGER IF EXISTS nls_${table}_times ON ${table}`,
+  `CREATE TRIGGER nls_${table}_times BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE PROCEDURE nls_${table}_times()`
+];
+
 // Дополнения к схеме для аккаунтов по паролю и профиля. Безопасно выполняются при каждом запуске.
 const MIGRATE = [
   `ALTER TABLE users ALTER COLUMN tg_id DROP NOT NULL`,
@@ -123,7 +135,20 @@ const MIGRATE = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS pid TEXT`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile TEXT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS users_login_key ON users (login_key)`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS users_pid ON users (pid)`
+  `CREATE UNIQUE INDEX IF NOT EXISTS users_pid ON users (pid)`,
+  // Время в понятном виде (ДД.ММ.ГГГГ ЧЧ:ММ:СС по часовому поясу TIMEZONE): колонки *_txt заполняет сама база
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at_txt TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_txt TEXT`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at_txt TEXT`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at_txt TEXT`,
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS created_at_txt TEXT`,
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS expires_at_txt TEXT`,
+  ...trig('users', [['created_at'], ['last_login']]),
+  ...trig('orders', [['created_at'], ['updated_at']]),
+  ...trig('sessions', [['created_at'], ['expires_at']]),
+  `UPDATE users SET created_at = created_at WHERE created_at_txt IS NULL OR last_login_txt IS NULL`,
+  `UPDATE orders SET created_at = created_at WHERE created_at_txt IS NULL OR updated_at_txt IS NULL`,
+  `UPDATE sessions SET created_at = created_at WHERE created_at_txt IS NULL OR expires_at_txt IS NULL`
 ];
 
 async function dbq(sql, params) { return (await pool.query(sql, params || [])).rows; }
@@ -139,6 +164,7 @@ async function initDb() {
     try {
       for (const sql of SCHEMA) await p.query(sql);
       for (const sql of MIGRATE) await p.query(sql);
+      await fixPids(p);
       pool = p;
       console.log('База данных подключена');
       return;
@@ -155,11 +181,19 @@ const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
 const newId = () => crypto.randomBytes(12).toString('base64url');
 const isUnique = e => !!e && (e.code === '23505' || /UNIQUE constraint failed|duplicate key/i.test(String(e.message)));
 
-const PID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-function newPid() {
-  const b = crypto.randomBytes(8);
-  let r = ''; for (let i = 0; i < 8; i++) r += PID_ALPHABET[b[i] % 32];
-  return r;
+// ID профиля: 8 цифр, первая цифра не 0 (например 48271905)
+function newPid() { return String(crypto.randomInt(10000000, 100000000)); }
+
+// Старые ID профиля с буквами заменяем на цифровые (один раз; у кого ID уже из цифр, не трогаем)
+async function fixPids(p) {
+  const bad = (await p.query("SELECT id FROM users WHERE pid IS NOT NULL AND pid !~ '^[0-9]+$'")).rows;
+  for (const r of bad) {
+    for (let i = 0; i < 10; i++) {
+      try { await p.query('UPDATE users SET pid = $1 WHERE id = $2', [newPid(), r.id]); break; }
+      catch (e) { if (!isUnique(e)) throw e; }
+    }
+  }
+  if (bad.length) console.log('ID профиля заменены на цифровые: ' + bad.length);
 }
 
 async function upsertUser(u) {
