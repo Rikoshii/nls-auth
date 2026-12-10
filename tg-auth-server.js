@@ -16,6 +16,9 @@
  *   BOT_TOKEN     токен бота от @BotFather (обязательно)
  *   ALLOW_ORIGIN  адрес сайта для CORS, например https://shop.example.com (по умолчанию *)
  *   PORT          порт сервера (по умолчанию 8787)
+ *   ADMIN_IDS     Telegram id владельца (или нескольких через запятую): сюда приходят заказы.
+ *                 Свой id покажет команда /id в боте.
+ *   TIMEZONE      часовой пояс для времени заказа (по умолчанию Europe/Moscow)
  *
  * Бот работает через getUpdates, поэтому у него не должен быть установлен webhook.
  * Сервер надо запускать по HTTPS (например, за nginx или Caddy).
@@ -29,6 +32,8 @@ const ORIGINS = (process.env.ALLOW_ORIGIN || '*')
   .split(',')
   .map(x => x.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''))
   .filter(Boolean);
+const ADMINS = (process.env.ADMIN_IDS || '').split(',').map(x => x.trim()).filter(x => /^\d+$/.test(x));
+const TZ = process.env.TIMEZONE || 'Europe/Moscow';
 const TTL = 5 * 60 * 1000;
 const MAX_PENDING = 5000;
 
@@ -83,6 +88,12 @@ async function handleUpdate(u) {
   // 3. Сюда добавляй свои команды, например:
   // if (/^\/help(?:@\w+)?$/.test(text)) { await tg('sendMessage', { chat_id: m.chat.id, text: '...' }); return; }
 
+  // /id: показывает Telegram id (нужен для ADMIN_IDS)
+  if (/^\/id(?:@\w+)?$/.test(text)) {
+    await tg('sendMessage', { chat_id: m.chat.id, parse_mode: 'HTML', text: 'Твой Telegram ID: <code>' + m.from.id + '</code>' });
+    return;
+  }
+
   // 4. Всё остальное
   await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Нажми /start, чтобы открыть меню.' });
 }
@@ -115,6 +126,117 @@ function send(res, code, obj, req) {
   res.end(JSON.stringify(obj));
 }
 
+/* ===== Заказы: сайт шлёт заказ, бот пересылает его владельцу ===== */
+const esc = v => String(v).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const seen = new Map();   // номер заказа -> когда забыть (защита от дублей)
+const hits = new Map();   // ip -> { n, reset } (ограничение частоты)
+let globalHits = { n: 0, reset: 0 };
+
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
+  return String(req.headers['x-real-ip'] || xf[xf.length - 1] || req.socket.remoteAddress || '');
+}
+
+function limited(ip) {
+  const now = Date.now();
+  if (now > globalHits.reset) globalHits = { n: 0, reset: now + 3600e3 };
+  if (++globalHits.n > 200) return true;                       // всего 200 заказов в час
+  let h = hits.get(ip);
+  if (!h || now > h.reset) { h = { n: 0, reset: now + 600e3 }; hits.set(ip, h); }
+  return ++h.n > 10;                                            // 10 заказов с одного адреса за 10 минут
+}
+
+function sweepOrders() {
+  const now = Date.now();
+  for (const [k, v] of seen) if (v < now) seen.delete(k);
+  for (const [k, v] of hits) if (v.reset < now) hits.delete(k);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0, big = false; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > limit) big = true; else chunks.push(c); });
+    req.on('end', () => big ? resolve(null) : resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function str(v, max) { return String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max); }
+
+function cleanOrder(b) {
+  if (!b || typeof b !== 'object') return null;
+  const no = str(b.no, 40);
+  if (!/^NLS-\d{6}-[A-Z2-9]{6}$/.test(no)) return null;
+  const id = str(b.id, 20);
+  if (!/^\d{6,12}$/.test(id)) return null;
+  if (!Array.isArray(b.it) || !b.it.length || b.it.length > 30) return null;
+  const it = [];
+  for (const x of b.it) {
+    if (!x || typeof x !== 'object') return null;
+    const q = Number(x.q), p = Number(x.p), l = str(x.l, 80);
+    if (!l || !Number.isInteger(q) || q < 1 || q > 999 || !Number.isFinite(p) || p < 0 || p > 1e7) return null;
+    it.push({ l, q, p });
+  }
+  const buyer = b.buyer && typeof b.buyer === 'object' ? b.buyer : {};
+  const tgb = buyer.tg && typeof buyer.tg === 'object' ? buyer.tg : null;
+  return {
+    no, id, it,
+    an: str(b.an, 24),
+    pay: str(b.pay, 30) || '—',
+    uc: Math.max(0, Math.min(1e7, Math.floor(Number(b.uc) || 0))),
+    total: it.reduce((a, x) => a + x.p * x.q, 0),
+    login: str(buyer.login, 33),
+    tgId: tgb && /^\d{1,15}$/.test(String(tgb.id)) ? String(tgb.id) : '',
+    tgUser: tgb && /^[A-Za-z0-9_]{0,32}$/.test(String(tgb.username || '')) ? String(tgb.username || '') : ''
+  };
+}
+
+function orderText(o) {
+  const money = n => n.toLocaleString('ru-RU') + ' ₽';
+  const when = new Date().toLocaleString('ru-RU', { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const lines = [
+    '🛒 <b>Новый заказ</b> <code>' + o.no + '</code>',
+    '🕒 ' + esc(when),
+    '',
+    '🎮 UID игрока: <code>' + o.id + '</code>' + (o.an ? ' (' + esc(o.an) + ')' : ''),
+    ...o.it.map(x => '• ' + esc(x.l) + ' × ' + x.q + ' — ' + money(x.p * x.q)),
+  ];
+  if (o.uc) lines.push('Всего ' + o.uc.toLocaleString('ru-RU') + ' UC');
+  lines.push('', '💳 Оплата: ' + esc(o.pay), '💰 Сумма: <b>' + money(o.total) + '</b>', '');
+  let buyer = '👤 Покупатель: ' + esc(o.login || '—');
+  if (o.tgId) buyer += ' · <a href="tg://user?id=' + o.tgId + '">' + (o.tgUser ? '@' + o.tgUser : 'Telegram ' + o.tgId) + '</a>';
+  lines.push(buyer);
+  return lines.join('\n');
+}
+
+async function handleOrder(req, res) {
+  try {
+    if (limited(clientIp(req))) return send(res, 429, { error: 'too many' }, req);
+    const raw = await readBody(req, 10000);
+    if (raw === null) return send(res, 413, { error: 'too big' }, req);
+    let body; try { body = JSON.parse(raw); } catch (e) { return send(res, 400, { error: 'bad json' }, req); }
+    const o = cleanOrder(body);
+    if (!o) return send(res, 400, { error: 'bad order' }, req);
+    sweepOrders();
+    if (seen.has(o.no)) return send(res, 200, { ok: true, dup: true }, req);   // повторная отправка того же заказа
+    if (!ADMINS.length) { console.error('ADMIN_IDS не задан: заказ ' + o.no + ' некому отправить'); return send(res, 503, { error: 'no admin' }, req); }
+    let okCount = 0;
+    for (const id of ADMINS) {
+      try {
+        const r = await tg('sendMessage', { chat_id: id, text: orderText(o), parse_mode: 'HTML', disable_web_page_preview: true });
+        if (r.ok) okCount++; else console.error('sendMessage ->', id, r.description);
+      } catch (e) { console.error('sendMessage ->', id, e.message); }
+    }
+    if (!okCount) return send(res, 502, { error: 'telegram' }, req);
+    seen.set(o.no, Date.now() + 24 * 3600e3);
+    console.log('Заказ ' + o.no + ' отправлен (' + okCount + '/' + ADMINS.length + ')');
+    return send(res, 200, { ok: true }, req);
+  } catch (e) {
+    console.error('order:', e.message);
+    return send(res, 500, { error: 'server' }, req);
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname !== '/') console.log(req.method, url.pathname, 'origin=' + (req.headers.origin || '-'), 'allowed=' + ORIGINS.join('|'));
@@ -135,6 +257,7 @@ const server = http.createServer((req, res) => {
     pending.delete(token); // одноразовый
     return send(res, 200, { status: 'ok', user: p.user }, req);
   }
+  if (req.method === 'POST' && url.pathname === '/order') return handleOrder(req, res);
   send(res, 404, { error: 'not found' }, req);
 });
 
@@ -142,6 +265,7 @@ const server = http.createServer((req, res) => {
   const me = await tg('getMe');
   if (!me.ok) { console.error('Неверный BOT_TOKEN:', me.description); process.exit(1); }
   botName = me.result.username;
+  if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
   server.listen(PORT, () => console.log('Сервер входа запущен на порту ' + PORT + ', бот @' + botName));
   pollUpdates();
 })();
