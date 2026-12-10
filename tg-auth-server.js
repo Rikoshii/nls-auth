@@ -82,6 +82,21 @@ const fmtDate = (ts, short) => new Date(Number(ts)).toLocaleString('ru-RU', shor
   ? { timeZone: TZ, day: '2-digit', month: '2-digit' }
   : { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
+/* Время в базе хранится текстом «ГГГГ-ММ-ДД ЧЧ:ММ:СС» по часовому поясу TIMEZONE: так его видно в таблице и оно сортируется правильно */
+function tsFmt(ms) {
+  const p = {};
+  for (const x of new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(Number(ms)))) p[x.type] = x.value;
+  return p.year + '-' + p.month + '-' + p.day + ' ' + p.hour + ':' + p.minute + ':' + p.second;
+}
+function tsParse(str) {   // обратно в миллисекунды (для сайта и бота)
+  const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)$/.exec(String(str || ''));
+  if (!m) return 0;
+  const asUtc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  let ms = asUtc;
+  for (let i = 0; i < 3; i++) ms = asUtc - (Date.parse(tsFmt(ms).replace(' ', 'T') + 'Z') - Math.floor(ms / 1000) * 1000);
+  return ms;
+}
+
 /* ===== База данных (PostgreSQL). SQL написан просто, чтобы работал и в тестах ===== */
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -89,42 +104,34 @@ const SCHEMA = [
      tg_id TEXT NOT NULL UNIQUE,
      username TEXT NOT NULL DEFAULT '',
      first_name TEXT NOT NULL DEFAULT '',
-     created_at BIGINT NOT NULL,
-     last_login BIGINT NOT NULL)`,
+     created_at TEXT NOT NULL,
+     last_login TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS sessions (
      token_hash TEXT PRIMARY KEY,
      user_id TEXT NOT NULL,
-     created_at BIGINT NOT NULL,
-     expires_at BIGINT NOT NULL)`,
+     created_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)`,
   `CREATE TABLE IF NOT EXISTS orders (
      no TEXT PRIMARY KEY,
      user_id TEXT NOT NULL,
      tg_id TEXT NOT NULL,
-     player_id TEXT NOT NULL,
+     player_uid TEXT NOT NULL,
      player_name TEXT NOT NULL DEFAULT '',
      pay TEXT NOT NULL,
      uc BIGINT NOT NULL,
      total BIGINT NOT NULL,
      items TEXT NOT NULL,
      status TEXT NOT NULL,
-     created_at BIGINT NOT NULL,
-     updated_at BIGINT NOT NULL)`,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS orders_user ON orders (user_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS orders_tg ON orders (tg_id, created_at)`
 ];
 
 const TZ_SQL = TZ.replace(/[^A-Za-z0-9_\/+-]/g, '') || 'Europe/Moscow';
-const TXT = col => `to_char(to_timestamp(NEW.${col}::double precision / 1000.0) AT TIME ZONE '${TZ_SQL}', 'DD.MM.YYYY HH24:MI:SS')`;
-const trig = (table, pairs) => [
-  `CREATE OR REPLACE FUNCTION nls_${table}_times() RETURNS trigger AS $$
-   BEGIN
-${pairs.map(([c]) => `     NEW.${c}_txt := ${TXT(c)};`).join('\n')}
-     RETURN NEW;
-   END $$ LANGUAGE plpgsql`,
-  `DROP TRIGGER IF EXISTS nls_${table}_times ON ${table}`,
-  `CREATE TRIGGER nls_${table}_times BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE PROCEDURE nls_${table}_times()`
-];
+const TIME_COLS = [['users', 'created_at'], ['users', 'last_login'], ['sessions', 'created_at'], ['sessions', 'expires_at'], ['orders', 'created_at'], ['orders', 'updated_at']];
+const colExists = (t, c, type) => `EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${t}' AND column_name = '${c}'${type ? " AND data_type = '" + type + "'" : ''})`;
 
 // Дополнения к схеме для аккаунтов по паролю и профиля. Безопасно выполняются при каждом запуске.
 const MIGRATE = [
@@ -132,23 +139,17 @@ const MIGRATE = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS login TEXT`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS login_key TEXT`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS pw_hash TEXT`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pid TEXT`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile TEXT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS users_login_key ON users (login_key)`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS users_pid ON users (pid)`,
-  // Время в понятном виде (ДД.ММ.ГГГГ ЧЧ:ММ:СС по часовому поясу TIMEZONE): колонки *_txt заполняет сама база
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at_txt TEXT`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_txt TEXT`,
-  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at_txt TEXT`,
-  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at_txt TEXT`,
-  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS created_at_txt TEXT`,
-  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS expires_at_txt TEXT`,
-  ...trig('users', [['created_at'], ['last_login']]),
-  ...trig('orders', [['created_at'], ['updated_at']]),
-  ...trig('sessions', [['created_at'], ['expires_at']]),
-  `UPDATE users SET created_at = created_at WHERE created_at_txt IS NULL OR last_login_txt IS NULL`,
-  `UPDATE orders SET created_at = created_at WHERE created_at_txt IS NULL OR updated_at_txt IS NULL`,
-  `UPDATE sessions SET created_at = created_at WHERE created_at_txt IS NULL OR expires_at_txt IS NULL`
+  // убираем лишнее из прошлой версии: триггеры и колонки *_txt
+  ...['users', 'orders', 'sessions'].flatMap(t => [`DROP TRIGGER IF EXISTS nls_${t}_times ON ${t}`, `DROP FUNCTION IF EXISTS nls_${t}_times()`]),
+  ...TIME_COLS.map(([t, c]) => `ALTER TABLE ${t} DROP COLUMN IF EXISTS ${c}_txt`),
+  // время: число (мс) -> текст «ГГГГ-ММ-ДД ЧЧ:ММ:СС»
+  ...TIME_COLS.map(([t, c]) => `DO $$ BEGIN IF ${colExists(t, c, 'bigint')} THEN
+     ALTER TABLE ${t} ALTER COLUMN ${c} TYPE TEXT USING to_char(to_timestamp(${c}::double precision / 1000.0) AT TIME ZONE '${TZ_SQL}', 'YYYY-MM-DD HH24:MI:SS');
+   END IF; END $$`),
+  // orders.player_id -> orders.player_uid
+  `DO $$ BEGIN IF ${colExists('orders', 'player_id')} THEN ALTER TABLE orders RENAME COLUMN player_id TO player_uid; END IF; END $$`
 ];
 
 async function dbq(sql, params) { return (await pool.query(sql, params || [])).rows; }
@@ -164,7 +165,7 @@ async function initDb() {
     try {
       for (const sql of SCHEMA) await p.query(sql);
       for (const sql of MIGRATE) await p.query(sql);
-      await fixPids(p);
+      await migrateIds(p);
       pool = p;
       console.log('База данных подключена');
       return;
@@ -178,22 +179,39 @@ async function initDb() {
 }
 
 const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
-const newId = () => crypto.randomBytes(12).toString('base64url');
 const isUnique = e => !!e && (e.code === '23505' || /UNIQUE constraint failed|duplicate key/i.test(String(e.message)));
 
 // ID профиля: 8 цифр, первая цифра не 0 (например 48271905)
 function newPid() { return String(crypto.randomInt(10000000, 100000000)); }
 
-// Старые ID профиля с буквами заменяем на цифровые (один раз; у кого ID уже из цифр, не трогаем)
-async function fixPids(p) {
-  const bad = (await p.query("SELECT id FROM users WHERE pid IS NOT NULL AND pid !~ '^[0-9]+$'")).rows;
-  for (const r of bad) {
-    for (let i = 0; i < 10; i++) {
-      try { await p.query('UPDATE users SET pid = $1 WHERE id = $2', [newPid(), r.id]); break; }
-      catch (e) { if (!isUnique(e)) throw e; }
+// Один раз: users.id становится цифровым ID профиля (тем же, что виден на сайте), колонка pid удаляется.
+// Те же цифры подставляются в orders.user_id и sessions.user_id, так что в базе нигде не остаётся букв-идентификаторов.
+async function migrateIds(p) {
+  if (!(await p.query('SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = \'users\' AND column_name = \'pid\'')).rows.length) return;
+  const c = await p.connect();
+  try {
+    await c.query('BEGIN');
+    const rows = (await c.query('SELECT id, pid FROM users')).rows;
+    const used = new Set();
+    for (const r of rows) { if (/^\d+$/.test(r.id)) used.add(r.id); if (/^\d+$/.test(r.pid || '')) used.add(r.pid); }
+    let changed = 0;
+    for (const r of rows) {
+      if (/^\d+$/.test(r.id)) continue;   // уже цифровой
+      let uid = /^\d+$/.test(r.pid || '') ? r.pid : '';
+      while (!uid || (used.has(uid) && uid !== r.pid)) uid = newPid();
+      used.add(uid);
+      await c.query('UPDATE orders SET user_id = $1 WHERE user_id = $2', [uid, r.id]);
+      await c.query('UPDATE sessions SET user_id = $1 WHERE user_id = $2', [uid, r.id]);
+      await c.query('UPDATE users SET id = $1 WHERE id = $2', [uid, r.id]);
+      changed++;
     }
-  }
-  if (bad.length) console.log('ID профиля заменены на цифровые: ' + bad.length);
+    await c.query('ALTER TABLE users DROP COLUMN pid');
+    await c.query('COMMIT');
+    console.log('ID профиля в базе теперь цифровые: ' + changed);
+  } catch (e) {
+    try { await c.query('ROLLBACK'); } catch (e2) { /* нет транзакции */ }
+    throw e;
+  } finally { c.release(); }
 }
 
 async function upsertUser(u) {
@@ -201,12 +219,12 @@ async function upsertUser(u) {
   for (let i = 0; i < 3; i++) {
     try {
       const rows = await dbq(
-        `INSERT INTO users (id, tg_id, username, first_name, created_at, last_login, pid) VALUES ($1, $2, $3, $4, $5, $5, $6)
-         ON CONFLICT (tg_id) DO UPDATE SET username = $3, first_name = $4, last_login = $5, pid = COALESCE(users.pid, $6)
+        `INSERT INTO users (id, tg_id, username, first_name, created_at, last_login) VALUES ($1, $2, $3, $4, $5, $5)
+         ON CONFLICT (tg_id) DO UPDATE SET username = $3, first_name = $4, last_login = $5
          RETURNING id, tg_id, username, first_name`,
-        [newId(), String(u.id), str(u.username, 32), str(u.first_name, 64), now, newPid()]);
+        [newPid(), String(u.id), str(u.username, 32), str(u.first_name, 64), tsFmt(now)]);
       return rows[0];
-    } catch (e) { if (!isUnique(e)) throw e; }   // совпал случайный pid: пробуем другой
+    } catch (e) { if (!isUnique(e)) throw e; }   // совпал случайный ID: пробуем другой
   }
   throw new Error('не удалось создать пользователя');
 }
@@ -226,25 +244,11 @@ async function checkPw(pw, stored) {
 }
 
 const LOGIN_RE = /^[A-Za-z0-9_.-]{3,20}$/;
-const USER_COLS = `u.id, u.tg_id, u.username, u.first_name, u.login, u.pid, u.profile, u.created_at, (u.pw_hash IS NOT NULL) AS has_pw`;
+const USER_COLS = `u.id, u.tg_id, u.username, u.first_name, u.login, u.profile, u.created_at, (u.pw_hash IS NOT NULL) AS has_pw`;
 
 async function loadUser(id) {
   const rows = await dbq(`SELECT ${USER_COLS} FROM users u WHERE u.id = $1`, [id]);
   return rows[0] || null;
-}
-
-// у старых пользователей нет pid («ID профиля» на сайте): выдаём при первом обращении
-async function ensurePid(u) {
-  if (u.pid) return u.pid;
-  for (let i = 0; i < 5; i++) {
-    try {
-      const r = await dbq('UPDATE users SET pid = $1 WHERE id = $2 AND pid IS NULL RETURNING pid', [newPid(), u.id]);
-      if (r[0]) return r[0].pid;
-      const cur = await dbq('SELECT pid FROM users WHERE id = $1', [u.id]);
-      return (cur[0] && cur[0].pid) || '';
-    } catch (e) { if (!isUnique(e)) throw e; }
-  }
-  return '';
 }
 
 function cleanProfile(p) {
@@ -260,12 +264,11 @@ function cleanProfile(p) {
 }
 
 async function userInfo(u) {
-  u.pid = await ensurePid(u);
   let profile = null;
   try { profile = cleanProfile(JSON.parse(u.profile)); } catch (e) { /* профиль ещё не сохранялся */ }
   return {
     id: u.tg_id || '', username: u.username || '', first_name: u.first_name || '',
-    login: u.login || '', pid: u.pid, createdAt: Number(u.created_at),
+    login: u.login || '', pid: u.id, createdAt: tsParse(u.created_at),
     hasPassword: !!u.has_pw, tg: u.tg_id ? { id: u.tg_id, username: u.username || '' } : null,
     profile
   };
@@ -277,9 +280,9 @@ async function registerUser(login, pw) {
   for (let i = 0; i < 3; i++) {
     try {
       const rows = await dbq(
-        `INSERT INTO users (id, tg_id, username, first_name, created_at, last_login, login, login_key, pw_hash, pid)
-         VALUES ($1, NULL, '', '', $2, $2, $3, $4, $5, $6) RETURNING id`,
-        [newId(), now, login, key, hash, newPid()]);
+        `INSERT INTO users (id, tg_id, username, first_name, created_at, last_login, login, login_key, pw_hash)
+         VALUES ($1, NULL, '', '', $2, $2, $3, $4, $5) RETURNING id`,
+        [newPid(), tsFmt(now), login, key, hash]);
       return rows[0];
     } catch (e) {
       if (!isUnique(e)) throw e;
@@ -293,7 +296,7 @@ async function newSession(userId) {
   const token = crypto.randomBytes(32).toString('base64url');
   const now = Date.now();
   await dbq('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)',
-    [hashTok(token), userId, now, now + SESSION_TTL]);
+    [hashTok(token), userId, tsFmt(now), tsFmt(now + SESSION_TTL)]);
   // держим не больше 10 последних сессий на человека
   await dbq(`DELETE FROM sessions WHERE user_id = $1 AND token_hash NOT IN
              (SELECT token_hash FROM sessions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 10)`, [userId]);
@@ -310,7 +313,7 @@ async function authUser(req) {
   if (!pool || !t) return null;
   const rows = await dbq(
     `SELECT ${USER_COLS} FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = $1 AND s.expires_at > $2`, [hashTok(t), Date.now()]);
+     WHERE s.token_hash = $1 AND s.expires_at > $2`, [hashTok(t), tsFmt(Date.now())]);
   return rows[0] || null;
 }
 
@@ -323,9 +326,9 @@ const ORDER_SELECT = `SELECT o.*, u.username, u.first_name, u.login FROM orders 
 function mapOrder(r) {
   let it = []; try { it = JSON.parse(r.items); } catch (e) { /* пусто */ }
   return {
-    no: r.no, id: r.player_id, an: r.player_name || '', pay: r.pay,
+    no: r.no, id: r.player_uid, an: r.player_name || '', pay: r.pay,
     uc: Number(r.uc), total: Number(r.total), status: r.status, st: STATUS[r.status] || r.status,
-    ts: Number(r.created_at), upd: Number(r.updated_at), it,
+    ts: tsParse(r.created_at), upd: tsParse(r.updated_at), it,
     tgId: r.tg_id || '', username: r.username || '', firstName: r.first_name || '', login: r.login || ''
   };
 }
@@ -375,9 +378,9 @@ async function createOrder(user, c) {
   for (let i = 0; i < 5; i++) {
     const no = newOrderNo(), now = Date.now();
     try {
-      await dbq(`INSERT INTO orders (no, user_id, tg_id, player_id, player_name, pay, uc, total, items, status, created_at, updated_at)
+      await dbq(`INSERT INTO orders (no, user_id, tg_id, player_uid, player_name, pay, uc, total, items, status, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
-        [no, user.id, user.tg_id || '', c.uid, c.an, c.pay, c.uc, c.total, JSON.stringify(c.items), 'new', now]);
+        [no, user.id, user.tg_id || '', c.uid, c.an, c.pay, c.uc, c.total, JSON.stringify(c.items), 'new', tsFmt(now)]);
       return getOrder(no);
     } catch (e) { if (!isUnique(e)) throw e; }   // такой номер уже есть: пробуем другой
   }
@@ -440,7 +443,7 @@ async function adminAction(cq, data) {
   const m = /^o:([wdc]):(NLS-\d{6}-[A-Z2-9]{6})$/.exec(data);
   if (!m || !pool) return { text: 'Не получилось', show_alert: true };
   const status = { w: 'work', d: 'done', c: 'cancel' }[m[1]];
-  const rows = await dbq('UPDATE orders SET status = $1, updated_at = $2 WHERE no = $3 AND status <> $1 RETURNING no', [status, Date.now(), m[2]]);
+  const rows = await dbq('UPDATE orders SET status = $1, updated_at = $2 WHERE no = $3 AND status <> $1 RETURNING no', [status, tsFmt(Date.now()), m[2]]);
   const o = await getOrder(m[2]);
   if (!o) return { text: 'Заказ не найден', show_alert: true };
   if (cq.message && cq.message.chat) {
@@ -652,7 +655,7 @@ async function handleNewOrder(req, res) {
   const body = await readJson(req, res); if (body === undefined) return;
   const chk = checkOrder(body);
   if (chk.error) return send(res, chk.error === 'prices' ? 409 : 400, { error: chk.error }, req);
-  const recent = await dbq('SELECT COUNT(*) AS n FROM orders WHERE user_id = $1 AND created_at > $2', [user.id, Date.now() - 3600e3]);
+  const recent = await dbq('SELECT COUNT(*) AS n FROM orders WHERE user_id = $1 AND created_at > $2', [user.id, tsFmt(Date.now() - 3600e3)]);
   if (Number(recent[0].n) >= 10) return send(res, 429, { error: 'too many' }, req);
   const o = await createOrder(user, chk.order);
   console.log('Заказ ' + o.no + ' создан, покупатель ' + user.tg_id);
@@ -709,7 +712,7 @@ async function handlePwLogin(req, res) {
     return send(res, 401, { error: 'bad credentials' }, req);   // один и тот же ответ для «нет логина» и «неверный пароль»
   }
   loginFails.delete(key);
-  await dbq('UPDATE users SET last_login = $1 WHERE id = $2', [Date.now(), rows[0].id]);
+  await dbq('UPDATE users SET last_login = $1 WHERE id = $2', [tsFmt(Date.now()), rows[0].id]);
   return sessionReply(res, req, rows[0].id);
 }
 
@@ -758,9 +761,9 @@ async function handleImport(req, res) {
     if (!o) continue;
     const ts = Number(x.ts), at = Number.isFinite(ts) && ts > 1.5e12 && ts <= now ? Math.floor(ts) : now;
     const r = await dbq(
-      `INSERT INTO orders (no, user_id, tg_id, player_id, player_name, pay, uc, total, items, status, created_at, updated_at)
+      `INSERT INTO orders (no, user_id, tg_id, player_uid, player_name, pay, uc, total, items, status, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'new', $10, $10) ON CONFLICT (no) DO NOTHING RETURNING no`,
-      [o.no, user.id, user.tg_id || '', o.id, o.an, o.pay, o.uc, o.total, JSON.stringify(o.it), at]);
+      [o.no, user.id, user.tg_id || '', o.id, o.an, o.pay, o.uc, o.total, JSON.stringify(o.it), tsFmt(at)]);
     if (r.length) { added++; room--; }
   }
   return send(res, 200, { ok: true, added }, req);
@@ -958,7 +961,7 @@ const server = http.createServer((req, res) => {
   tg('setMyCommands', { commands: [{ command: 'start', description: 'Главное меню' }] }).catch(() => {});
   if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
   setInterval(sweepAuth, 600e3).unref();
-  setInterval(() => { if (pool) dbq('DELETE FROM sessions WHERE expires_at < $1', [Date.now()]).catch(() => {}); }, 3600e3).unref();
+  setInterval(() => { if (pool) dbq('DELETE FROM sessions WHERE expires_at < $1', [tsFmt(Date.now())]).catch(() => {}); }, 3600e3).unref();
   server.listen(PORT, () => console.log('Сервер запущен на порту ' + PORT + ', бот @' + botName));
   pollUpdates();
 })();
