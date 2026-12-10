@@ -530,27 +530,202 @@ const SECTIONS = [
   { k: 'UC', i: '💰' }, { k: 'Royal Pass', i: '👑' }, { k: 'Bonus Pass', i: '🎁' },
   { k: 'Prize Pass', i: '🏅' }, { k: 'Prime', i: '⭐' }, { k: 'Bentley', i: '🚗' }
 ];
-function shopKeyboard() {
+function shopKeyboard(tgId) {
   const rows = [];
   for (let i = 0; i < SECTIONS.length; i += 2)
     rows.push(SECTIONS.slice(i, i + 2).map((s, j) => ({ text: s.i + ' ' + s.k, callback_data: 'sec:' + (i + j) })));
+  rows.push([{ text: cartButtonText(cartInfo(tgId)), callback_data: 'cart' }]);
   rows.push([{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '← Назад в меню', callback_data: 'menu' }]);
   return { inline_keyboard: rows };
 }
 function sectionText(sec) {
-  const items = CATALOG.items.filter(x => x.c === sec.k).sort((a, b) => a.p - b.p);
-  return sec.i + ' <b>' + esc(sec.k) + '</b>\n\n' + items.map(x => '• ' + esc(x.l) + ' — <b>' + money(x.p) + '</b>').join('\n') +
-    '\n\nЗаказ оформляется на сайте.';
+  return sec.i + ' <b>' + esc(sec.k) + '</b>\n\nНажми на товар, чтобы добавить его в корзину. Каждое нажатие добавляет ещё одну штуку.';
 }
-function sectionKeyboard() {
-  return { inline_keyboard: [
-    [{ text: '🛒 Заказать на сайте', url: SHOP_URL }],
-    [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]
-  ] };
+
+/* ===== Корзина в боте: хранится в памяти сервера сутки (после перезапуска сервера очищается).
+   Заказ оформляется на сайте: там вводятся UID и способ оплаты. ===== */
+const CART_TTL = 24 * 3600e3, CART_MAX_ITEMS = 40, CART_MAX_QTY = 99;
+const carts = new Map();   // Telegram id -> { items: Map(название -> количество), exp }
+function getCart(tgId, create) {
+  const key = String(tgId), now = Date.now();
+  let c = carts.get(key);
+  if (c && c.exp < now) { carts.delete(key); c = null; }
+  if (!c && create) { c = { items: new Map(), exp: 0 }; carts.set(key, c); }
+  if (c) c.exp = now + CART_TTL;
+  return c || null;
+}
+function cartInfo(tgId) {
+  const c = getCart(tgId, false);
+  let n = 0, sum = 0, uc = 0; const lines = [];
+  if (c) for (const [l, q] of c.items) {
+    const it = PRICES.get(l);
+    if (!it) continue;
+    n += q; sum += it.p * q; uc += it.u * q; lines.push({ it, q });
+  }
+  return { n, sum, uc, lines };
+}
+function cartText(tgId) {
+  const { n, sum, uc, lines } = cartInfo(tgId);
+  if (!n) return '🧺 <b>Корзина</b>\n\nПока пусто. Открой «🛍 Товары» и нажимай на нужные позиции.';
+  return '🧺 <b>Корзина</b>\n\n' +
+    lines.map(x => '• ' + esc(x.it.l) + ' × ' + x.q + ' — <b>' + money(x.it.p * x.q) + '</b>').join('\n') +
+    '\n\nИтого: <b>' + money(sum) + '</b>' + (uc ? ' · ' + uc.toLocaleString('ru-RU') + ' UC' : '') +
+    '\n\nКак оформить? На сайте корзина откроется сама, вход выполнится через этот Telegram.' + (pool ? ' Или оформи заказ прямо здесь, в боте.' : '');
+}
+function cartKeyboard(tgId) {
+  if (!cartInfo(tgId).n) return { inline_keyboard: [[{ text: '🛍 Товары', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]] };
+  const rows = [[{ text: '🌐 Оплатить на сайте', callback_data: 'pw' }]];
+  if (pool) rows.push([{ text: '💳 Оплатить тут', callback_data: 'pt' }]);
+  rows.push([{ text: '🗑 Сбросить корзину', callback_data: 'rst' }], [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
+  return { inline_keyboard: rows };
+}
+const cartButtonText = info => '🧺 Корзина' + (info.n ? ' (' + info.n + ' · ' + money(info.sum) + ')' : '');
+
+function sectionKeyboard(secIdx, tgId) {
+  const sec = SECTIONS[secIdx], c = getCart(tgId, false);
+  const items = CATALOG.items.map((x, i) => ({ x, i })).filter(o => o.x.c === sec.k).sort((a, b) => a.x.p - b.x.p);
+  const rows = [];
+  for (let i = 0; i < items.length; i += 2)
+    rows.push(items.slice(i, i + 2).map(o => {
+      const q = c && c.items.get(o.x.l);
+      return { text: (q ? q + '× ' : '') + o.x.l + ' · ' + money(o.x.p), callback_data: 'a:' + o.i };
+    }));
+  const info = cartInfo(tgId);
+  const cartRow = [{ text: cartButtonText(info), callback_data: 'cart' }];
+  if (info.n) cartRow.push({ text: '🗑 Сбросить', callback_data: 'rs:' + secIdx });
+  rows.push(cartRow, [{ text: '🌐 Открыть сайт', url: SHOP_URL }], [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]);
+  return { inline_keyboard: rows };
+}
+
+/* ===== Перенос корзины на сайт: одноразовая ссылка, по ней сайт входит под этим же Telegram и кладёт товары в корзину ===== */
+const HANDOFF_TTL = 15 * 60e3;
+const handoffs = new Map();      // токен -> { exp, from, items }
+const handoffHits = new Map();   // ip -> { n, reset }
+function makeHandoff(from, lines) {
+  for (const [t, h] of handoffs) if (h.from.id === from.id || h.exp < Date.now()) handoffs.delete(t);
+  if (handoffs.size >= 5000) return '';
+  const token = crypto.randomBytes(24).toString('base64url');
+  handoffs.set(token, {
+    exp: Date.now() + HANDOFF_TTL,
+    from: { id: from.id, username: from.username || '', first_name: from.first_name || '' },
+    items: lines.map(x => ({ l: x.it.l, q: x.q }))
+  });
+  return token;
+}
+
+/* ===== Оформление заказа прямо в боте: UID -> способ оплаты -> промокод -> подтверждение. Заказ тот же, что с сайта. ===== */
+const DIALOG_TTL = 30 * 60e3;
+const dialogs = new Map();   // Telegram id -> { step, uid, pay, promo, recent, mid, exp }
+function getDialog(tgId) {
+  const key = String(tgId), d = dialogs.get(key);
+  if (d && d.exp < Date.now()) { dialogs.delete(key); return null; }
+  if (d) d.exp = Date.now() + DIALOG_TTL;
+  return d || null;
+}
+function startDialog(tgId) {
+  const d = { step: 'uid', uid: '', pay: '', promo: '', recent: [], mid: 0, busy: false, exp: Date.now() + DIALOG_TTL };
+  dialogs.set(String(tgId), d);
+  return d;
+}
+function cartItems(tgId) {
+  const c = getCart(tgId, false);
+  return c ? [...c.items].map(([l, q]) => ({ l, q })) : [];
+}
+// те же правила, что у заказа с сайта: цены и скидку считает сервер
+function dlgCheck(tgId, d, promo) {
+  return checkOrder({ uid: d.uid || '000000', pay: d.pay || CATALOG.pay[0], items: cartItems(tgId), promo: promo === undefined ? (d.promo || undefined) : promo });
+}
+async function recentUids(tgId) {
+  const rows = await dbq('SELECT player_uid FROM orders WHERE tg_id = $1 ORDER BY created_at DESC LIMIT 30', [String(tgId)]);
+  const out = [];
+  for (const r of rows) if (!out.includes(r.player_uid)) out.push(r.player_uid);
+  return out.slice(0, 3);
+}
+const dlgCancelRow = [{ text: '❌ Отмена', callback_data: 'dx' }];
+function dlgView(tgId, d) {
+  let chk = dlgCheck(tgId, d);
+  if (chk.error === 'promo invalid') { d.promo = ''; chk = dlgCheck(tgId, d); }   // промокод успел закончиться
+  if (chk.error)
+    return { text: '⚠️ В корзине есть позиция, которой уже нет в каталоге. Сбрось корзину и собери её заново.', kb: { inline_keyboard: [dlgCancelRow] } };
+  const sum = cartInfo(tgId).sum;
+  if (d.step === 'uid') {
+    const rows = d.recent.map((u, i) => [{ text: 'UID ' + u, callback_data: 'u:' + i }]);
+    rows.push(dlgCancelRow);
+    return { text: '💳 <b>Оплата в боте</b>\n\nК оплате: <b>' + money(sum) + '</b>\n\nНапиши игровой UID: только цифры, от 6 до 12 знаков. Пароль от игры не нужен.' + (d.recent.length ? '\nИли выбери один из прошлых:' : ''), kb: { inline_keyboard: rows } };
+  }
+  if (d.step === 'pay') {
+    const rows = [];
+    for (let i = 0; i < CATALOG.pay.length; i += 2)
+      rows.push(CATALOG.pay.slice(i, i + 2).map((x, j) => ({ text: x, callback_data: 'pm:' + (i + j) })));
+    rows.push([{ text: '✏️ Другой UID', callback_data: 'db' }], dlgCancelRow);
+    return { text: 'UID игрока: <code>' + esc(d.uid) + '</code>\n\nВыбери способ оплаты:', kb: { inline_keyboard: rows } };
+  }
+  if (d.step === 'promo')
+    return { text: 'Способ оплаты: <b>' + esc(d.pay) + '</b>\n\nЕсть промокод? Напиши его сообщением или нажми «Пропустить».', kb: { inline_keyboard: [[{ text: 'Пропустить', callback_data: 'pr0' }], dlgCancelRow] } };
+  const o = chk.order;
+  return {
+    text: '🧾 <b>Проверь заказ</b>\n\n' + o.items.map(x => '• ' + esc(x.l) + ' × ' + x.q + ' — ' + money(x.p * x.q)).join('\n') +
+      '\n\nUID игрока: <code>' + esc(d.uid) + '</code>\nОплата: ' + esc(o.pay) +
+      (o.promo ? '\nПромокод ' + esc(o.promo) + ': −' + money(o.discount) : '') +
+      '\n\nИтого: <b>' + money(o.total) + '</b>',
+    kb: { inline_keyboard: [[{ text: '✅ Создать заказ', callback_data: 'ok' }], [{ text: '✏️ Изменить данные', callback_data: 'db' }, dlgCancelRow[0]]] }
+  };
+}
+// editId: заменить то сообщение, по которому нажали кнопку; иначе новое сообщение (у прошлого шага кнопки убираем)
+async function dlgShow(chatId, tgId, editId) {
+  const d = getDialog(tgId);
+  if (!d) return;
+  const v = dlgView(tgId, d);
+  const msg = { chat_id: chatId, text: v.text, parse_mode: 'HTML', reply_markup: v.kb };
+  if (editId) { await tg('editMessageText', { ...msg, message_id: editId }).catch(() => {}); d.mid = editId; return; }
+  if (d.mid) await tg('editMessageReplyMarkup', { chat_id: chatId, message_id: d.mid, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+  const r = await tg('sendMessage', msg).catch(() => null);
+  d.mid = r && r.ok ? r.result.message_id : 0;
+}
+async function dlgText(m, d, text) {
+  const chat = m.chat.id, uid = m.from.id;
+  if (d.step === 'uid') {
+    const v = text.replace(/\s/g, '');
+    if (!/^\d{6,12}$/.test(v)) return tg('sendMessage', { chat_id: chat, text: 'UID — только цифры, от 6 до 12 знаков. Напиши ещё раз.' });
+    d.uid = v; d.step = 'pay';
+    return dlgShow(chat, uid);
+  }
+  if (d.step === 'promo') {
+    const code = text.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{1,24}$/.test(code) || dlgCheck(uid, d, code).error)
+      return tg('sendMessage', { chat_id: chat, text: 'Такого промокода нет или он не действует. Напиши другой или нажми «Пропустить».' });
+    d.promo = code; d.step = 'confirm';
+    return dlgShow(chat, uid);
+  }
+  return tg('sendMessage', { chat_id: chat, text: 'Выбери вариант кнопкой выше или нажми «Отмена».' });
+}
+async function dlgCreate(msg, from, d) {
+  const chk = dlgCheck(from.id, d);
+  if (chk.error) { await dlgShow(msg.chat.id, from.id, msg.message_id); return { text: 'Не получилось оформить заказ: проверь корзину.', show_alert: true }; }
+  if (d.busy) return {};
+  d.busy = true;
+  try {
+    const user = await upsertUser({ id: from.id, username: from.username || '', first_name: from.first_name || '' });
+    const recent = await dbq('SELECT COUNT(*) AS n FROM orders WHERE user_id = $1 AND created_at > $2', [user.id, tsFmt(Date.now() - 3600e3)]);
+    if (Number(recent[0].n) >= 10) return { text: 'Слишком много заказов за последний час. Попробуй позже.', show_alert: true };
+    const o = await createOrder(user, chk.order);
+    carts.delete(String(from.id)); dialogs.delete(String(from.id));
+    console.log('Заказ ' + o.no + ' создан в боте, покупатель ' + from.id);
+    await tg('editMessageText', {
+      chat_id: msg.chat.id, message_id: msg.message_id, parse_mode: 'HTML',
+      text: '✅ <b>Заказ создан</b>\n\n№ <code>' + o.no + '</code>\n' + o.it.map(x => '• ' + esc(x.l) + ' × ' + x.q).join('\n') +
+        '\n\nUID игрока: <code>' + esc(o.id) + '</code>\nОплата: ' + esc(o.pay) + (o.promo ? '\nПромокод ' + esc(o.promo) + ': −' + money(o.disc) : '') +
+        '\nИтого: <b>' + money(o.total) + '</b>\n\nСтатус будет приходить сюда. Заказ виден в «📦 Мои заказы» и на сайте в профиле.',
+      reply_markup: { inline_keyboard: [[{ text: '📦 Мои заказы', callback_data: 'my' }], [{ text: '🏠 Меню', callback_data: 'menu' }]] }
+    }).catch(() => {});
+    if (!ADMINS.length) console.error('ADMIN_IDS не задан: владелец не получит уведомление о заказе ' + o.no);
+    await notifyAdmins(o);
+    return { text: 'Заказ создан' };
+  } finally { d.busy = false; }
 }
 
 function menuKeyboard() {
-  const rows = [[{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '🛍 Товары', callback_data: 'shop' }]];
+  const rows = [[{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '🛍 Товары', callback_data: 'shop' }, { text: '🧺 Корзина', callback_data: 'cart' }]];
   if (pool) rows.push([{ text: '📦 Мои заказы', callback_data: 'my' }]);
   rows.push([{ text: '📖 Как заказать', callback_data: 'how' }, { text: '❓ Вопросы', callback_data: 'faq' }]);
   const last = [{ text: '📢 Канал', url: CHANNEL_URL }];
@@ -569,14 +744,72 @@ async function menuAction(cq, key) {
   const msg = cq.message;
   if (!msg || !msg.chat || msg.chat.type !== 'private') return;
   const base = { chat_id: msg.chat.id, message_id: msg.message_id };
+  const uid = cq.from.id;
   if (key === 'menu') {
     await tg('editMessageText', { ...base, text: TEXTS.menu, reply_markup: menuKeyboard() });
   } else if (key === 'how' || key === 'faq') {
     await tg('editMessageText', { ...base, text: TEXTS[key], parse_mode: 'HTML', reply_markup: backKeyboard });
   } else if (key === 'shop') {
-    await tg('editMessageText', { ...base, text: '🛍 <b>Товары</b>\n\nВыбери раздел:', parse_mode: 'HTML', reply_markup: shopKeyboard() });
+    await tg('editMessageText', { ...base, text: '🛍 <b>Товары</b>\n\nВыбери раздел:', parse_mode: 'HTML', reply_markup: shopKeyboard(uid) });
   } else if (/^sec:\d+$/.test(key) && SECTIONS[+key.slice(4)]) {
-    await tg('editMessageText', { ...base, text: sectionText(SECTIONS[+key.slice(4)]), parse_mode: 'HTML', reply_markup: sectionKeyboard() });
+    const si = +key.slice(4);
+    await tg('editMessageText', { ...base, text: sectionText(SECTIONS[si]), parse_mode: 'HTML', reply_markup: sectionKeyboard(si, uid) });
+  } else if (/^a:\d+$/.test(key)) {   // товар -> в корзину
+    const item = CATALOG.items[+key.slice(2)];
+    if (!item) return { text: 'Товар не найден. Открой раздел заново.', show_alert: true };
+    const c = getCart(uid, true);
+    const have = c.items.get(item.l) || 0;
+    if (!have && c.items.size >= CART_MAX_ITEMS) return { text: 'В корзине уже ' + CART_MAX_ITEMS + ' разных позиций. Оформи заказ или сбрось корзину.', show_alert: true };
+    if (have >= CART_MAX_QTY) return { text: 'Максимум ' + CART_MAX_QTY + ' шт. одной позиции.', show_alert: true };
+    c.items.set(item.l, have + 1);
+    const si = SECTIONS.findIndex(x => x.k === item.c);
+    if (si >= 0) await tg('editMessageReplyMarkup', { ...base, reply_markup: sectionKeyboard(si, uid) }).catch(() => {});
+    return { text: '✅ ' + item.l + ' × ' + (have + 1) + '. В корзине: ' + money(cartInfo(uid).sum) };
+  } else if (key === 'cart') {
+    await tg('editMessageText', { ...base, text: cartText(uid), parse_mode: 'HTML', reply_markup: cartKeyboard(uid) });
+  } else if (key === 'pw') {   // оплатить на сайте: корзина едет на сайт под этим же Telegram
+    const info = cartInfo(uid);
+    if (!info.n) return { text: 'Корзина пуста', show_alert: true };
+    const token = pool ? makeHandoff(cq.from, info.lines) : '';
+    const link = token ? SHOP_URL + '#bot=' + token : SHOP_URL;
+    await tg('editMessageText', { ...base, parse_mode: 'HTML',
+      text: cartText(uid) + '\n\n' + (token ? 'Нажми кнопку ниже: магазин откроется с этой корзиной, а вход выполнится автоматически. Ссылка одноразовая и действует 15 минут.' : 'Открой магазин и выбери эти товары.'),
+      reply_markup: { inline_keyboard: [[{ text: '🌐 Открыть магазин с корзиной', url: link }], [{ text: '← К корзине', callback_data: 'cart' }, { text: '🏠 Меню', callback_data: 'menu' }]] } });
+  } else if (key === 'pt') {   // оплатить тут: бот спрашивает данные и создаёт заказ
+    if (!pool) return { text: 'Оформление в боте сейчас недоступно. Используй сайт.', show_alert: true };
+    if (!cartInfo(uid).n) return { text: 'Корзина пуста', show_alert: true };
+    const d = startDialog(uid);
+    d.recent = await recentUids(uid).catch(() => []);
+    await dlgShow(msg.chat.id, uid, msg.message_id);
+  } else if (/^(?:u:\d|pm:\d+|pr0|db|ok|dx)$/.test(key)) {
+    const d = getDialog(uid);
+    if (!d) return { text: 'Оформление закончилось. Открой «🧺 Корзина» и начни заново.', show_alert: true };
+    if (key === 'dx') {
+      dialogs.delete(String(uid));
+      await tg('editMessageText', { ...base, text: cartText(uid), parse_mode: 'HTML', reply_markup: cartKeyboard(uid) });
+    } else if (key === 'db') {
+      d.step = 'uid'; d.promo = '';
+      await dlgShow(msg.chat.id, uid, msg.message_id);
+    } else if (key.startsWith('u:') && d.step === 'uid' && d.recent[+key.slice(2)]) {
+      d.uid = d.recent[+key.slice(2)]; d.step = 'pay';
+      await dlgShow(msg.chat.id, uid, msg.message_id);
+    } else if (key.startsWith('pm:') && d.step === 'pay' && CATALOG.pay[+key.slice(3)]) {
+      d.pay = CATALOG.pay[+key.slice(3)]; d.step = 'promo';
+      await dlgShow(msg.chat.id, uid, msg.message_id);
+    } else if (key === 'pr0' && d.step === 'promo') {
+      d.promo = ''; d.step = 'confirm';
+      await dlgShow(msg.chat.id, uid, msg.message_id);
+    } else if (key === 'ok' && d.step === 'confirm') {
+      return dlgCreate(msg, cq.from, d);
+    } else return { text: 'Это действие уже неактуально.' };
+  } else if (key === 'rst') {   // сброс из окна корзины
+    carts.delete(String(uid));
+    await tg('editMessageText', { ...base, text: cartText(uid), parse_mode: 'HTML', reply_markup: cartKeyboard(uid) });
+    return { text: 'Корзина очищена' };
+  } else if (/^rs:\d+$/.test(key) && SECTIONS[+key.slice(3)]) {   // сброс из окна раздела
+    carts.delete(String(uid));
+    await tg('editMessageReplyMarkup', { ...base, reply_markup: sectionKeyboard(+key.slice(3), uid) }).catch(() => {});
+    return { text: 'Корзина очищена' };
   } else if (key === 'my') {
     await tg('editMessageText', { ...base, text: await myOrdersText(cq.from.id), parse_mode: 'HTML', reply_markup: backKeyboard });
   }
@@ -587,7 +820,7 @@ async function handleCallback(cq) {
   try {
     const data = String(cq.data || '');
     if (data.startsWith('o:')) answer = await adminAction(cq, data);
-    else await menuAction(cq, data);
+    else answer = (await menuAction(cq, data)) || {};
   } catch (e) {
     console.error('callback:', e.message);
   } finally {
@@ -642,6 +875,7 @@ async function handleUpdate(u) {
 
   // 2. Обычный /start (без параметра) и /menu: главное меню бота
   if (/^\/(?:start|menu)(?:@\w+)?(?:\s|$)/.test(text)) {
+    dialogs.delete(String(m.from.id));
     await showMenu(m.chat.id);
     return;
   }
@@ -660,6 +894,9 @@ async function handleUpdate(u) {
 
   // Сюда добавляй свои команды, например:
   // if (/^\/help(?:@\w+)?$/.test(text)) { await tg('sendMessage', { chat_id: m.chat.id, text: '...' }); return; }
+
+  const dlg = getDialog(m.from.id);
+  if (dlg && !text.startsWith('/')) return dlgText(m, dlg, text);
 
   await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Вот меню:', reply_markup: menuKeyboard() });
 }
@@ -739,7 +976,7 @@ function bump(map, key, win) {
 }
 function sweepAuth() {
   const now = Date.now();
-  for (const m of [regHits, loginIpHits, loginFails]) for (const [k, v] of m) if (v.reset < now) m.delete(k);
+  for (const m of [regHits, loginIpHits, loginFails, handoffHits]) for (const [k, v] of m) if (v.reset < now) m.delete(k);
 }
 
 async function sessionReply(res, req, userId, extra) {
@@ -940,6 +1177,21 @@ async function route(req, res) {
     return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=login_' + token }, req);
   }
 
+  // Сайт открыт из бота по ссылке с токеном: меняем токен (одноразовый) на вход и корзину
+  if (req.method === 'POST' && path === '/auth/handoff') {
+    const ip = clientIp(req);
+    if (tooMany(handoffHits, ip, 30)) return send(res, 429, { error: 'too many' }, req);
+    bump(handoffHits, ip, 600e3);
+    const b = await readJson(req, res); if (b === undefined) return;
+    const t = String((b && b.token) || '');
+    const h = handoffs.get(t);
+    if (!pool || !h || h.exp < Date.now()) return send(res, 404, { error: 'expired' }, req);
+    handoffs.delete(t);   // одноразовый
+    const u = await upsertUser(h.from);
+    const session = await newSession(u.id);
+    return send(res, 200, { ok: true, session, user: { id: u.tg_id }, items: h.items }, req);
+  }
+
   if (req.method === 'GET' && path === '/tg/poll') {
     const token = url.searchParams.get('token') || '';
     const p = pending.get(token);
@@ -1026,6 +1278,12 @@ const server = http.createServer((req, res) => {
   tg('setMyCommands', { commands: [{ command: 'start', description: 'Главное меню' }] }).catch(() => {});
   if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
   setInterval(sweepAuth, 600e3).unref();
+  setInterval(() => {
+    const n = Date.now();
+    for (const [k, c] of carts) if (c.exp < n) carts.delete(k);
+    for (const [k, d] of dialogs) if (d.exp < n) dialogs.delete(k);
+    for (const [k, h] of handoffs) if (h.exp < n) handoffs.delete(k);
+  }, 600e3).unref();
   setInterval(() => { if (pool) dbq('DELETE FROM sessions WHERE expires_at < $1', [tsFmt(Date.now())]).catch(() => {}); }, 3600e3).unref();
   server.listen(PORT, () => console.log('Сервер запущен на порту ' + PORT + ', бот @' + botName));
   pollUpdates();
