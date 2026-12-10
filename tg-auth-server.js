@@ -131,17 +131,24 @@ async function dbq(sql, params) { return (await pool.query(sql, params || [])).r
 async function initDb() {
   if (!DATABASE_URL) { console.warn('DATABASE_URL не задан: заказы на сервере и «Мои заказы» отключены'); return; }
   if (!Pool) { console.error('Модуль pg не найден: выполни npm install. Заказы на сервере отключены'); return; }
-  const p = new Pool({ connectionString: DATABASE_URL, ssl: process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined });
-  p.on('error', e => console.error('pg:', e.message));
-  try {
-    for (const sql of SCHEMA) await p.query(sql);
-    for (const sql of MIGRATE) await p.query(sql);
-    pool = p;
-    console.log('База данных подключена');
-  } catch (e) {
-    console.error('Не удалось подключиться к базе:', e.code || '', e.message, '— заказы на сервере отключены');
-    try { await p.end(); } catch (e2) { /* закрыто */ }
+  // Приватная сеть Railway поднимается не сразу после старта, поэтому пробуем несколько раз (всего около 45 секунд)
+  const TRIES = 6;
+  for (let n = 1; n <= TRIES; n++) {
+    const p = new Pool({ connectionString: DATABASE_URL, ssl: process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined });
+    p.on('error', e => console.error('pg:', e.message));
+    try {
+      for (const sql of SCHEMA) await p.query(sql);
+      for (const sql of MIGRATE) await p.query(sql);
+      pool = p;
+      console.log('База данных подключена');
+      return;
+    } catch (e) {
+      console.error('База: попытка ' + n + '/' + TRIES + ' не удалась:', e.code || '', e.message);
+      try { await p.end(); } catch (e2) { /* закрыто */ }
+      if (n < TRIES) await new Promise(r => setTimeout(r, n * 3000));
+    }
   }
+  console.error('Не удалось подключиться к базе: заказы на сервере отключены. Проверь DATABASE_URL (Variable Reference на Postgres)');
 }
 
 const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
