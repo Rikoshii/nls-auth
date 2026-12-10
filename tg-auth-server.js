@@ -148,6 +148,11 @@ const MIGRATE = [
   ...TIME_COLS.map(([t, c]) => `DO $$ BEGIN IF ${colExists(t, c, 'bigint')} THEN
      ALTER TABLE ${t} ALTER COLUMN ${c} TYPE TEXT USING to_char(to_timestamp(${c}::double precision / 1000.0) AT TIME ZONE '${TZ_SQL}', 'YYYY-MM-DD HH24:MI:SS');
    END IF; END $$`),
+  // уровень аккаунта (колонка в таблице users, обновляется сервером)
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS level TEXT NOT NULL DEFAULT '1 · Бронза'`,
+  // промокод и размер скидки в заказе
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS promo TEXT`,
+  `ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount BIGINT NOT NULL DEFAULT 0`,
   // orders.player_id -> orders.player_uid
   `DO $$ BEGIN IF ${colExists('orders', 'player_id')} THEN ALTER TABLE orders RENAME COLUMN player_id TO player_uid; END IF; END $$`
 ];
@@ -327,16 +332,32 @@ function mapOrder(r) {
   let it = []; try { it = JSON.parse(r.items); } catch (e) { /* пусто */ }
   return {
     no: r.no, id: r.player_uid, an: r.player_name || '', pay: r.pay,
-    uc: Number(r.uc), total: Number(r.total), status: r.status, st: STATUS[r.status] || r.status,
+    uc: Number(r.uc), total: Number(r.total), promo: r.promo || '', disc: Number(r.discount) || 0, status: r.status, st: STATUS[r.status] || r.status,
     ts: tsParse(r.created_at), upd: tsParse(r.updated_at), it,
     tgId: r.tg_id || '', username: r.username || '', firstName: r.first_name || '', login: r.login || ''
   };
 }
-const publicOrder = o => ({ no: o.no, id: o.id, an: o.an, pay: o.pay, uc: o.uc, total: o.total, status: o.status, st: o.st, ts: o.ts, upd: o.upd, it: o.it });
+const publicOrder = o => ({ no: o.no, id: o.id, an: o.an, pay: o.pay, uc: o.uc, total: o.total, promo: o.promo, disc: o.disc, status: o.status, st: o.st, ts: o.ts, upd: o.upd, it: o.it });
 
 async function getOrder(no) {
   const rows = await dbq(ORDER_SELECT + ' WHERE o.no = $1', [no]);
   return rows[0] ? mapOrder(rows[0]) : null;
+}
+
+/* Уровень аккаунта по сумме заказов (отменённые не считаются): пишется в users.level, видно в таблице базы */
+function levelOf(sum) {
+  let i = 0;
+  CATALOG.levels.forEach((l, k) => { if (sum >= l.min) i = k; });
+  return (i + 1) + ' · ' + CATALOG.levels[i].n;
+}
+async function refreshLevel(userId) {
+  try {
+    const r = await dbq("SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE user_id = $1 AND status <> 'cancel'", [userId]);
+    await dbq('UPDATE users SET level = $1 WHERE id = $2', [levelOf(Number(r[0].s)), userId]);
+  } catch (e) { console.error('level:', e.message); }
+}
+async function refreshAllLevels() {
+  for (const u of await dbq('SELECT id FROM users')) await refreshLevel(u.id);
 }
 
 // Проверяем присланное сайтом и считаем всё по каталогу сервера: цены с сайта не берём на веру.
@@ -362,7 +383,17 @@ function checkOrder(b) {
     const cat = PRICES.get(l);
     items.push({ l, q, p: cat.p }); uc += cat.u * q; total += cat.p * q;
   }
-  return { order: { uid, an: str(b.an, 24), pay, items, uc, total } };
+  // Промокод: считаем скидку здесь, сайту верить нельзя
+  let promo = '', discount = 0;
+  const code = str(b.promo, 24).toUpperCase();
+  if (code) {
+    const p = Object.prototype.hasOwnProperty.call(CATALOG.promos || {}, code) ? CATALOG.promos[code] : null;
+    const today = new Date().toISOString().slice(0, 10);
+    if (!p || !(p.pct || p.off) || (p.end && p.end < today)) return { error: 'promo invalid' };
+    discount = p.pct ? Math.round(total * Math.min(p.pct, 100) / 100) : Math.min(Number(p.off) || 0, total);
+    promo = code;
+  }
+  return { order: { uid, an: str(b.an, 24), pay, items, uc, total: total - discount, promo, discount } };
 }
 
 const ORDER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -378,9 +409,10 @@ async function createOrder(user, c) {
   for (let i = 0; i < 5; i++) {
     const no = newOrderNo(), now = Date.now();
     try {
-      await dbq(`INSERT INTO orders (no, user_id, tg_id, player_uid, player_name, pay, uc, total, items, status, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
-        [no, user.id, user.tg_id || '', c.uid, c.an, c.pay, c.uc, c.total, JSON.stringify(c.items), 'new', tsFmt(now)]);
+      await dbq(`INSERT INTO orders (no, user_id, tg_id, player_uid, player_name, pay, uc, total, items, status, created_at, updated_at, promo, discount)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13)`,
+        [no, user.id, user.tg_id || '', c.uid, c.an, c.pay, c.uc, c.total, JSON.stringify(c.items), 'new', tsFmt(now), c.promo || null, c.discount || 0]);
+      await refreshLevel(user.id);
       return getOrder(no);
     } catch (e) { if (!isUnique(e)) throw e; }   // такой номер уже есть: пробуем другой
   }
@@ -403,7 +435,9 @@ function adminText(o) {
     ...o.it.map(x => '• ' + esc(x.l) + ' × ' + x.q + ' — ' + money(x.p * x.q))
   ];
   if (o.uc) lines.push('Всего ' + o.uc.toLocaleString('ru-RU') + ' UC');
-  lines.push('', '💳 Оплата: ' + esc(o.pay), '💰 Сумма: <b>' + money(o.total) + '</b>', '', buyerLine(o));
+  lines.push('', '💳 Оплата: ' + esc(o.pay));
+  if (o.promo) lines.push('🏷️ Промокод: <code>' + esc(o.promo) + '</code> (−' + money(o.disc) + ')');
+  lines.push('💰 Сумма: <b>' + money(o.total) + '</b>', '', buyerLine(o));
   return lines.join('\n');
 }
 
@@ -443,13 +477,14 @@ async function adminAction(cq, data) {
   const m = /^o:([wdc]):(NLS-\d{6}-[A-Z2-9]{6})$/.exec(data);
   if (!m || !pool) return { text: 'Не получилось', show_alert: true };
   const status = { w: 'work', d: 'done', c: 'cancel' }[m[1]];
-  const rows = await dbq('UPDATE orders SET status = $1, updated_at = $2 WHERE no = $3 AND status <> $1 RETURNING no', [status, tsFmt(Date.now()), m[2]]);
+  const rows = await dbq('UPDATE orders SET status = $1, updated_at = $2 WHERE no = $3 AND status <> $1 RETURNING no, user_id', [status, tsFmt(Date.now()), m[2]]);
   const o = await getOrder(m[2]);
   if (!o) return { text: 'Заказ не найден', show_alert: true };
   if (cq.message && cq.message.chat) {
     await tg('editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, text: adminText(o), parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: adminKeyboard(o) }).catch(() => {});
   }
   if (!rows.length) return { text: 'Статус уже: ' + o.st };
+  await refreshLevel(rows[0].user_id);   // отмена и возврат заказа меняют сумму, а значит и уровень
   await notifyCustomer(o);
   return { text: 'Статус: ' + o.st };
 }
@@ -490,8 +525,32 @@ const TEXTS = {
     '<b>Как войти на сайт?</b>\nНажми «Войти через Telegram» на сайте, затем Start у этого бота.'
 };
 
+/* Разделы товаров в боте: k — значение c из catalog.js, i — значок кнопки */
+const SECTIONS = [
+  { k: 'UC', i: '💰' }, { k: 'Royal Pass', i: '👑' }, { k: 'Bonus Pass', i: '🎁' },
+  { k: 'Prize Pass', i: '🏅' }, { k: 'Prime', i: '⭐' }, { k: 'Bentley', i: '🚗' }
+];
+function shopKeyboard() {
+  const rows = [];
+  for (let i = 0; i < SECTIONS.length; i += 2)
+    rows.push(SECTIONS.slice(i, i + 2).map((s, j) => ({ text: s.i + ' ' + s.k, callback_data: 'sec:' + (i + j) })));
+  rows.push([{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '← Назад в меню', callback_data: 'menu' }]);
+  return { inline_keyboard: rows };
+}
+function sectionText(sec) {
+  const items = CATALOG.items.filter(x => x.c === sec.k).sort((a, b) => a.p - b.p);
+  return sec.i + ' <b>' + esc(sec.k) + '</b>\n\n' + items.map(x => '• ' + esc(x.l) + ' — <b>' + money(x.p) + '</b>').join('\n') +
+    '\n\nЗаказ оформляется на сайте.';
+}
+function sectionKeyboard() {
+  return { inline_keyboard: [
+    [{ text: '🛒 Заказать на сайте', url: SHOP_URL }],
+    [{ text: '← К разделам', callback_data: 'shop' }, { text: '🏠 Меню', callback_data: 'menu' }]
+  ] };
+}
+
 function menuKeyboard() {
-  const rows = [[{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }]];
+  const rows = [[{ text: '🛒 Открыть сайт магазина', url: SHOP_URL }], [{ text: '🛍 Товары', callback_data: 'shop' }]];
   if (pool) rows.push([{ text: '📦 Мои заказы', callback_data: 'my' }]);
   rows.push([{ text: '📖 Как заказать', callback_data: 'how' }, { text: '❓ Вопросы', callback_data: 'faq' }]);
   const last = [{ text: '📢 Канал', url: CHANNEL_URL }];
@@ -514,6 +573,10 @@ async function menuAction(cq, key) {
     await tg('editMessageText', { ...base, text: TEXTS.menu, reply_markup: menuKeyboard() });
   } else if (key === 'how' || key === 'faq') {
     await tg('editMessageText', { ...base, text: TEXTS[key], parse_mode: 'HTML', reply_markup: backKeyboard });
+  } else if (key === 'shop') {
+    await tg('editMessageText', { ...base, text: '🛍 <b>Товары</b>\n\nВыбери раздел:', parse_mode: 'HTML', reply_markup: shopKeyboard() });
+  } else if (/^sec:\d+$/.test(key) && SECTIONS[+key.slice(4)]) {
+    await tg('editMessageText', { ...base, text: sectionText(SECTIONS[+key.slice(4)]), parse_mode: 'HTML', reply_markup: sectionKeyboard() });
   } else if (key === 'my') {
     await tg('editMessageText', { ...base, text: await myOrdersText(cq.from.id), parse_mode: 'HTML', reply_markup: backKeyboard });
   }
@@ -766,6 +829,7 @@ async function handleImport(req, res) {
       [o.no, user.id, user.tg_id || '', o.id, o.an, o.pay, o.uc, o.total, JSON.stringify(o.it), tsFmt(at)]);
     if (r.length) { added++; room--; }
   }
+  if (added) await refreshLevel(user.id);
   return send(res, 200, { ok: true, added }, req);
 }
 
@@ -958,6 +1022,7 @@ const server = http.createServer((req, res) => {
   if (!me.ok) { console.error('Неверный BOT_TOKEN:', me.description); process.exit(1); }
   botName = me.result.username;
   await initDb();
+  if (pool) refreshAllLevels().catch(e => console.error('levels:', e.message));   // один раз при запуске: заполняет уровни у уже существующих пользователей
   tg('setMyCommands', { commands: [{ command: 'start', description: 'Главное меню' }] }).catch(() => {});
   if (!ADMINS.length) console.warn('ADMIN_IDS не задан: уведомления о заказах отключены (свой id покажет команда /id в боте)');
   setInterval(sweepAuth, 600e3).unref();
