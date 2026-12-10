@@ -3,7 +3,7 @@
  * Node.js 18+, без зависимостей.
  *
  * Как это работает:
- *   1. Сайт просит у сервера одноразовый токен (POST /tg/start) и получает ссылку t.me/<бот>?start=<токен>.
+ *   1. Сайт просит у сервера одноразовый токен (POST /tg/start) и получает ссылку t.me/<бот>?start=login_<токен>.
  *   2. Пользователь открывает ссылку и нажимает Start. Telegram сам присылает боту
  *      его настоящий id и ник, подделать их нельзя.
  *   3. Сайт опрашивает сервер (GET /tg/poll?token=...) и, когда бот подтвердил токен,
@@ -52,21 +52,39 @@ function sweep() {
   for (const [k, v] of pending) if (v.exp < now) pending.delete(k);
 }
 
-async function handleUpdate(u) {
-  const m = u.message;
-  if (!m || !m.text || !m.from || !m.chat || m.chat.type !== 'private') return;
-  const match = m.text.match(/^\/start\s+([A-Za-z0-9_-]{16,64})$/);
-  if (!match) {
-    await tg('sendMessage', { chat_id: m.chat.id, text: 'Чтобы войти на сайт NLS, нажми «Войти через Telegram» на сайте.' });
-    return;
-  }
-  const p = pending.get(match[1]);
+const WELCOME = 'Привет! Это бот магазина NLS.\n\nЗдесь будут другие функции магазина. Чтобы войти на сайт, нажми «Войти через Telegram» на сайте.';
+
+// Вход на сайт: ссылка вида t.me/<бот>?start=login_<токен> (параметр в ссылке Telegram делает только через /start).
+async function handleLogin(m, token) {
+  const p = pending.get(token);
   if (!p || p.exp < Date.now() || p.user) {
     await tg('sendMessage', { chat_id: m.chat.id, text: 'Ссылка устарела. Вернись на сайт и нажми «Войти через Telegram» ещё раз.' });
     return;
   }
   p.user = { id: m.from.id, username: m.from.username || '', first_name: m.from.first_name || '' };
   await tg('sendMessage', { chat_id: m.chat.id, text: 'Готово! Вернись на сайт: вход выполнен.' });
+}
+
+async function handleUpdate(u) {
+  const m = u.message;
+  if (!m || !m.text || !m.from || !m.chat || m.chat.type !== 'private') return;
+  const text = m.text.trim();
+
+  // 1. Вход на сайт: /start login_<токен>
+  const login = text.match(/^\/start(?:@\w+)?\s+login_([A-Za-z0-9_-]{16,64})$/);
+  if (login) return handleLogin(m, login[1]);
+
+  // 2. Обычный /start (без параметра): главное меню бота
+  if (/^\/start(?:@\w+)?(?:\s|$)/.test(text)) {
+    await tg('sendMessage', { chat_id: m.chat.id, text: WELCOME });
+    return;
+  }
+
+  // 3. Сюда добавляй свои команды, например:
+  // if (/^\/help(?:@\w+)?$/.test(text)) { await tg('sendMessage', { chat_id: m.chat.id, text: '...' }); return; }
+
+  // 4. Всё остальное
+  await tg('sendMessage', { chat_id: m.chat.id, text: 'Не понял команду. Нажми /start, чтобы открыть меню.' });
 }
 
 async function pollUpdates() {
@@ -107,7 +125,7 @@ const server = http.createServer((req, res) => {
     if (pending.size >= MAX_PENDING) return send(res, 429, { error: 'busy' }, req);
     const token = crypto.randomBytes(24).toString('base64url');
     pending.set(token, { exp: Date.now() + TTL, user: null });
-    return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=' + token }, req);
+    return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=login_' + token }, req);
   }
   if (req.method === 'GET' && url.pathname === '/tg/poll') {
     const token = url.searchParams.get('token') || '';
