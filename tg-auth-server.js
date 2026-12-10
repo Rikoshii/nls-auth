@@ -25,7 +25,10 @@ const crypto = require('crypto');
 
 const TOKEN = process.env.BOT_TOKEN;
 const PORT = +process.env.PORT || 8787;
-const ORIGIN = process.env.ALLOW_ORIGIN || '*';
+const ORIGINS = (process.env.ALLOW_ORIGIN || '*')
+  .split(',')
+  .map(x => x.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, ''))
+  .filter(Boolean);
 const TTL = 5 * 60 * 1000;
 const MAX_PENDING = 5000;
 
@@ -80,10 +83,13 @@ async function pollUpdates() {
   }
 }
 
-function send(res, code, obj) {
+function send(res, code, obj, req) {
+  const reqOrigin = req && req.headers.origin;
+  const allow = ORIGINS.includes('*') ? '*' : (ORIGINS.includes(reqOrigin) ? reqOrigin : ORIGINS[0]);
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
-    'access-control-allow-origin': ORIGIN,
+    'access-control-allow-origin': allow,
+    'vary': 'Origin',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': 'content-type',
     'cache-control': 'no-store'
@@ -93,24 +99,25 @@ function send(res, code, obj) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
-  if (req.method === 'OPTIONS') return send(res, 204, {});
-  if (req.method === 'GET' && url.pathname === '/') return send(res, 200, { ok: true }); // для проверки работы (UptimeRobot)
+  if (url.pathname !== '/') console.log(req.method, url.pathname, 'origin=' + (req.headers.origin || '-'), 'allowed=' + ORIGINS.join('|'));
+  if (req.method === 'OPTIONS') return send(res, 204, {}, req);
+  if (req.method === 'GET' && url.pathname === '/') return send(res, 200, { ok: true }, req); // для проверки работы (UptimeRobot)
   if (req.method === 'POST' && url.pathname === '/tg/start') {
     sweep();
-    if (pending.size >= MAX_PENDING) return send(res, 429, { error: 'busy' });
+    if (pending.size >= MAX_PENDING) return send(res, 429, { error: 'busy' }, req);
     const token = crypto.randomBytes(24).toString('base64url');
     pending.set(token, { exp: Date.now() + TTL, user: null });
-    return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=' + token });
+    return send(res, 200, { token, url: 'https://t.me/' + botName + '?start=' + token }, req);
   }
   if (req.method === 'GET' && url.pathname === '/tg/poll') {
     const token = url.searchParams.get('token') || '';
     const p = pending.get(token);
-    if (!p || p.exp < Date.now()) { pending.delete(token); return send(res, 200, { status: 'expired' }); }
-    if (!p.user) return send(res, 200, { status: 'pending' });
+    if (!p || p.exp < Date.now()) { pending.delete(token); return send(res, 200, { status: 'expired' }, req); }
+    if (!p.user) return send(res, 200, { status: 'pending' }, req);
     pending.delete(token); // одноразовый
-    return send(res, 200, { status: 'ok', user: p.user });
+    return send(res, 200, { status: 'ok', user: p.user }, req);
   }
-  send(res, 404, { error: 'not found' });
+  send(res, 404, { error: 'not found' }, req);
 });
 
 (async () => {
